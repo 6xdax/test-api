@@ -15,6 +15,7 @@ from .constants import (
     RESULT_COLUMNS,
     TASK_HISTORY_COLUMNS,
     TASK_HISTORY_CSV,
+    VIDEO_REQUEST_LOG_JSONL,
 )
 from .models import RequestMetrics
 
@@ -132,6 +133,16 @@ def append_results(rows: list[RequestMetrics]) -> None:
     )
     frame = frame.reindex(columns=RESULT_COLUMNS)
     frame.to_csv(RESULTS_CSV, mode="a", index=False, header=False)
+
+
+def append_video_request_log(row: dict[str, Any]) -> None:
+    VIDEO_REQUEST_LOG_JSONL.parent.mkdir(parents=True, exist_ok=True)
+    normalized = {
+        "timestamp": row.get("timestamp") or utc_now_iso(),
+        **{key: value for key, value in row.items() if key != "timestamp"},
+    }
+    with VIDEO_REQUEST_LOG_JSONL.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(normalized, ensure_ascii=False, default=str) + "\n")
 
 
 def upsert_task_history(row: dict[str, Any]) -> None:

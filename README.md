@@ -29,8 +29,12 @@
 
 ### 视频测试
 
-- 创建任务：`POST /v1/video/generations`
-- 查询任务：`GET /v1/video/generations/{task_id}`
+- 通用 HTTP 创建任务：默认按 TokenRouter `POST https://api.tokenrouter.com/v1/video/generations` 填充，也可手动输入请求 Method、URL、Headers、Body
+- 通用 HTTP 查询/轮询：默认按 TokenRouter `GET https://api.tokenrouter.com/v1/video/generations/{task_id}` 填充，也可手动输入轮询 Method、URL 模板、Headers、Body 模板
+- 支持用字段路径解析 `task_id`、`status`、`progress`、`result_url`
+- 支持创建后自动轮询、并发创建、并发轮询与实时状态表
+- 所有视频创建/轮询请求的参数、响应、耗时和错误会追加写入 `video_request_logs.jsonl`
+- 保留 OpenAI 兼容快捷模式：`POST /v1/video/generations` 与 `GET /v1/video/generations/{task_id}`
 - 支持创建后自动轮询、状态追踪、结果 URL 落盘
 - 支持 Kling / Hailuo / Seedance / Happyhorse / Custom 工作流
 

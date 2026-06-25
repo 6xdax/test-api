@@ -13,5 +13,6 @@ __pycache__/
 .streamlit/
 
 *.csv
+*.jsonl
 
 artifacts/
