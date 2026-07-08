@@ -78,6 +78,7 @@ def save_history(
     models: list[str],
     selected_models: list[str],
     model_catalog: dict[str, list[str]] | None = None,
+    persist_api_key: bool = False,
 ) -> None:
     history_df = load_history_df()
     normalized_base_url = base_url.rstrip("/")
@@ -86,7 +87,7 @@ def save_history(
         [
             {
                 "base_url": normalized_base_url,
-                "api_key": api_key,
+                "api_key": api_key if persist_api_key else "",
                 "model_list": json.dumps(models, ensure_ascii=False),
                 "selected_models": json.dumps(selected_models, ensure_ascii=False),
                 "model_catalog": json.dumps(normalized_catalog, ensure_ascii=False),
@@ -108,8 +109,78 @@ def append_results(rows: list[RequestMetrics]) -> None:
         [
             {
                 "timestamp": row.timestamp,
+                "source": "text",
+                "provider": "Generic HTTP",
                 "base_url": row.base_url,
                 "model": row.model,
+                "case_id": "",
+                "case_name": "",
+                "case_tags": "",
+                "status": row.status,
+                "ttft": row.ttft,
+                "tpot": row.tpot,
+                "token/s": (row.total_tokens / row.total_time)
+                if (row.total_time is not None and row.total_time > 0 and row.total_tokens is not None)
+                else None,
+                "total_time": row.total_time,
+                "create_time": None,
+                "poll_count": None,
+                "terminal_status": "",
+                "output_count": None,
+                "total_tokens": row.total_tokens,
+                "scenario": row.scenario,
+                "concurrent": row.concurrent,
+                "request_index": row.request_index,
+                "input_text": row.input_text,
+                "output_text": row.output_text,
+                "artifact_paths": "",
+                "error": row.error,
+                "start_at": row.start_at,
+                "first_token_at": row.first_token_at,
+                "end_at": row.end_at,
+            }
+            for row in rows
+        ]
+    )
+    frame = frame.reindex(columns=RESULT_COLUMNS)
+    frame.to_csv(RESULTS_CSV, mode="a", index=False, header=False)
+
+
+def append_result_rows(rows: list[dict[str, Any]]) -> None:
+    ensure_csv_file(RESULTS_CSV, RESULT_COLUMNS)
+    _ensure_results_schema()
+    if not rows:
+        return
+    normalized_rows: list[dict[str, Any]] = []
+    for row in rows:
+        normalized = {column: row.get(column, None) for column in RESULT_COLUMNS}
+        normalized["timestamp"] = normalized.get("timestamp") or utc_now_iso()
+        normalized_rows.append(normalized)
+    frame = pd.DataFrame(normalized_rows).reindex(columns=RESULT_COLUMNS)
+    frame.to_csv(RESULTS_CSV, mode="a", index=False, header=False)
+
+
+def request_metrics_to_result_rows(
+    rows: list[RequestMetrics],
+    *,
+    source: str = "text",
+    provider: str = "Generic HTTP",
+    case_id: str = "",
+    case_name: str = "",
+    case_tags: str = "",
+) -> list[dict[str, Any]]:
+    result_rows: list[dict[str, Any]] = []
+    for row in rows:
+        result_rows.append(
+            {
+                "timestamp": row.timestamp,
+                "source": source,
+                "provider": provider,
+                "base_url": row.base_url,
+                "model": row.model,
+                "case_id": case_id,
+                "case_name": case_name,
+                "case_tags": case_tags,
                 "status": row.status,
                 "ttft": row.ttft,
                 "tpot": row.tpot,
@@ -128,11 +199,8 @@ def append_results(rows: list[RequestMetrics]) -> None:
                 "first_token_at": row.first_token_at,
                 "end_at": row.end_at,
             }
-            for row in rows
-        ]
-    )
-    frame = frame.reindex(columns=RESULT_COLUMNS)
-    frame.to_csv(RESULTS_CSV, mode="a", index=False, header=False)
+        )
+    return result_rows
 
 
 def append_video_request_log(row: dict[str, Any]) -> None:
@@ -142,7 +210,7 @@ def append_video_request_log(row: dict[str, Any]) -> None:
         **{key: value for key, value in row.items() if key != "timestamp"},
     }
     with VIDEO_REQUEST_LOG_JSONL.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(normalized, ensure_ascii=False, default=str) + "\n")
+        handle.write(json.dumps(_redact_sensitive_values(normalized), ensure_ascii=False, default=str) + "\n")
 
 
 def upsert_task_history(row: dict[str, Any]) -> None:
@@ -204,6 +272,22 @@ def safe_json_loads(raw_value: Any, fallback: Any) -> Any:
         return json.loads(raw_value)
     except json.JSONDecodeError:
         return fallback
+
+
+def _redact_sensitive_values(value: Any) -> Any:
+    sensitive_keys = {"authorization", "api_key", "apikey", "x-api-key", "token", "access_token"}
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if key_text.lower() in sensitive_keys:
+                redacted[key] = "***REDACTED***"
+            else:
+                redacted[key] = _redact_sensitive_values(item)
+        return redacted
+    if isinstance(value, list):
+        return [_redact_sensitive_values(item) for item in value]
+    return value
 
 
 def _ensure_results_schema() -> None:

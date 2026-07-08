@@ -43,9 +43,17 @@ def _safe_name(raw: str, fallback: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "_", value).strip("_") or fallback
 
 
-def _download_binary(url: str, timeout: int = 30) -> bytes:
-    with urlopen(url, timeout=timeout) as response:
-        return response.read()
+def _download_binary(url: str, timeout: int = 30, retries: int = 2) -> bytes:
+    last_error: Exception | None = None
+    for _ in range(max(1, retries + 1)):
+        try:
+            with urlopen(url, timeout=timeout) as response:
+                return response.read()
+        except Exception as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("下载失败")
 
 
 def _artifact_root(source: str) -> Path:
@@ -176,23 +184,38 @@ def _split_artifact_paths(raw_value: object) -> list[str]:
     return [item.strip() for item in text.split("|") if item.strip()]
 
 
-def _render_local_artifact_preview(path_value: str) -> None:
+def _format_file_size(size_bytes: int) -> str:
+    value = float(size_bytes)
+    for unit in ["B", "KB", "MB", "GB"]:
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} {unit}"
+        value /= 1024
+    return f"{size_bytes} B"
+
+
+def _render_local_artifact_preview(path_value: str, preview_width: int | None, show_video_preview: bool) -> None:
     file_path = Path(path_value)
     if not file_path.exists() or not file_path.is_file():
         st.warning(f"文件不存在: {path_value}")
         return
 
+    stat = file_path.stat()
+    modified_at = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    st.caption(f"{file_path.name} | {_format_file_size(stat.st_size)} | {modified_at}")
+
     suffix = file_path.suffix.lower()
     if suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
-        st.image(str(file_path), caption=file_path.name, width="stretch")
+        st.image(str(file_path), caption=file_path.name, width=preview_width)
         return
 
     if suffix in {".mp4", ".mov", ".webm", ".m4v"}:
+        if not show_video_preview:
+            st.caption("视频预览已关闭，可在上方切换后再加载。")
+            return
         try:
             st.video(file_path.read_bytes())
         except Exception:
             st.video(str(file_path))
-        st.caption(file_path.name)
         return
 
     st.info(f"暂不支持预览该格式: {file_path.name}")
@@ -238,7 +261,29 @@ def render_artifact_browser(source: str) -> None:
         st.info("该任务没有可用本地文件路径。")
         return
 
+    size_options = {
+        "小 (240px)": 240,
+        "中 (420px)": 420,
+        "大 (720px)": 720,
+        "自适应": None,
+    }
+    control_col, video_col = st.columns([1, 1])
+    with control_col:
+        selected_size = st.selectbox(
+            "预览尺寸",
+            options=list(size_options.keys()),
+            index=1,
+            key=f"artifact_preview_size_{source}",
+        )
+    with video_col:
+        show_video_preview = st.checkbox(
+            "加载视频预览",
+            value=False,
+            key=f"artifact_video_preview_{source}",
+        )
+
     st.caption(f"本地产物数量: {len(paths)}")
     for index, path_value in enumerate(paths, start=1):
         st.markdown(f"{index}. {path_value}")
-        _render_local_artifact_preview(path_value)
+        with st.expander(f"预览 {index}", expanded=index == 1):
+            _render_local_artifact_preview(path_value, size_options[selected_size], show_video_preview)

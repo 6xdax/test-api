@@ -5,17 +5,19 @@ import json
 import re
 import time
 
+import pandas as pd
 import streamlit as st
 
+from .datasets import (
+    case_metadata,
+    default_case,
+    evaluate_expected_checks,
+    render_payload_template,
+)
+from .provider_templates import dumps_json, render_template, template_names
 from .ui_task_history import render_artifact_browser, render_task_history, save_task_history, save_video_result_to_local
-from .storage import append_video_request_log
+from .storage import append_result_rows, append_video_request_log, utc_now_iso
 from .video_models import (
-    create_video_task,
-    create_video_tasks_concurrently,
-    parse_task_id,
-    parse_task_info,
-    query_video_task,
-    query_video_tasks_concurrently,
     query_video_json_concurrently,
     request_video_json,
     request_video_json_concurrently,
@@ -35,6 +37,7 @@ TOKENROUTER_DEFAULT_BODY = {
   }
 TOKENROUTER_DEFAULT_TERMINAL_STATUSES = "SUCCESS,SUCCEEDED,FAILURE,FAILED,CANCELLED,CANCELED"
 UNLIMITED_POLL_SENTINEL = 1_000_000
+MAX_POLL_DURATION_SECONDS = 30 * 60
 KNOWN_TERMINAL_STATUSES = {"SUCCESS", "SUCCEEDED", "COMPLETED", "COMPLETE", "DONE", "FAILURE", "FAILED", "ERROR", "CANCELLED", "CANCELED"}
 
 
@@ -76,16 +79,36 @@ def _apply_tokenrouter_generic_defaults(api_key: str) -> None:
     st.session_state["generic_video_concurrent_poll_times"] = 0
 
 
-def _ensure_tokenrouter_generic_defaults(api_key: str) -> None:
+def _default_video_create_url(base_url: str) -> str:
+    normalized = base_url.strip().rstrip("/")
+    if not normalized:
+        return TOKENROUTER_CREATE_URL
+    return f"{normalized}/v1/video/generations"
+
+
+def _default_video_poll_url_template(base_url: str) -> str:
+    return f"{_default_video_create_url(base_url)}/{{task_id}}"
+
+
+def _ensure_tokenrouter_generic_defaults(api_key: str, base_url: str = "") -> None:
     old_body = '{\n  "model": "your-video-model",\n  "prompt": "A cinematic video prompt"\n}'
     if "generic_video_create_url" not in st.session_state:
         _apply_tokenrouter_generic_defaults(api_key)
+        st.session_state["generic_video_last_base_url"] = base_url.strip().rstrip("/")
         return
     if st.session_state.get("generic_video_body_json") == old_body:
         _apply_tokenrouter_generic_defaults(api_key)
+        st.session_state["generic_video_last_base_url"] = base_url.strip().rstrip("/")
         return
+    # Base URL 变化时直接重新生成创建 URL 和轮询 URL 模板，避免字符串替换导致路径重复累积
+    last_base = st.session_state.get("generic_video_last_base_url", "")
+    current_base = base_url.strip().rstrip("/")
+    if current_base and current_base != last_base:
+        st.session_state["generic_video_create_url"] = _default_video_create_url(base_url)
+        st.session_state["generic_video_poll_url_template"] = _default_video_poll_url_template(base_url)
+        st.session_state["generic_video_last_base_url"] = current_base
     defaults: dict[str, object] = {
-        "generic_video_task_id_path": "data.task_id",
+        "generic_video_task_id_path": "task_id",
         "generic_video_status_path": "data.status",
         "generic_video_progress_path": "data.progress",
         "generic_video_result_url_path": "data.result_url",
@@ -105,84 +128,6 @@ def _ensure_tokenrouter_generic_defaults(api_key: str) -> None:
             current = str(st.session_state.get(key, ""))
             if "Bearer YOUR_API_KEY" in current:
                 st.session_state[key] = current.replace("Bearer YOUR_API_KEY", f"Bearer {api_key.strip()}")
-
-
-def _apply_video_official_example(provider: str, workflow: str) -> None:
-    if provider == "Hailuo" and workflow == "Text to Video":
-        st.session_state["video_model_select"] = "MiniMax-Hailuo-2.3"
-        st.session_state["video_prompt"] = "A white fox running across a snowy field, cinematic motion and soft lighting"
-        st.session_state["video_size"] = "768P"
-        st.session_state["video_duration"] = 6
-        st.session_state["video_metadata_json"] = "{}"
-    elif provider == "Hailuo" and workflow == "Image to Video":
-        st.session_state["video_model_select"] = "I2V-01"
-        st.session_state["video_prompt"] = "A subtle blink, gentle head movement, and a slow push-in camera"
-        st.session_state["video_first_frame_image"] = "https://example.com/source.png"
-        st.session_state["video_size"] = "768P"
-        st.session_state["video_duration"] = 6
-        st.session_state["video_metadata_json"] = "{}"
-    elif provider == "Kling" and workflow == "Text to Video":
-        st.session_state["video_model_select"] = "kling-v3"
-        st.session_state["video_prompt"] = "A silver robot walking through a rainy neon alley"
-        st.session_state["video_size"] = "720P"
-        st.session_state["video_duration"] = 5
-        st.session_state["video_metadata_json"] = '{\n  "mode": "pro",\n  "aspect_ratio": "16:9",\n  "sound": "on",\n  "negative_prompt": "blurry, low quality"\n}'
-    elif provider == "Kling" and workflow == "Image to Video":
-        st.session_state["video_model_select"] = "kling-v2-6"
-        st.session_state["video_prompt"] = "The girl smiles slightly and the camera slowly pushes in"
-        st.session_state["video_image"] = "https://example.com/portrait.png"
-        st.session_state["video_size"] = "720P"
-        st.session_state["video_duration"] = 5
-        st.session_state["video_metadata_json"] = '{\n  "mode": "pro",\n  "sound": "off",\n  "negative_prompt": "flicker, blur"\n}'
-    elif provider == "Seedance" and workflow == "Text to Video":
-        st.session_state["video_model_select"] = "doubao-seedance-1-0-lite-t2v"
-        st.session_state["video_prompt"] = "A vintage sports car driving along a coastal road at sunset"
-        st.session_state["video_size"] = "1080P"
-        st.session_state["video_duration"] = 5
-        st.session_state["video_metadata_json"] = '{\n  "duration": 5,\n  "resolution": "1080p",\n  "ratio": "16:9",\n  "generate_audio": true\n}'
-    elif provider == "Seedance" and workflow == "Image to Video":
-        st.session_state["video_model_select"] = "doubao-seedance-1-0-lite-i2v"
-        st.session_state["video_prompt"] = "The subject looks up toward the camera while hair moves gently in the wind"
-        st.session_state["video_images_text"] = "https://example.com/input-image.png"
-        st.session_state["video_size"] = "720P"
-        st.session_state["video_duration"] = 5
-        st.session_state["video_metadata_json"] = '{\n  "duration": 5,\n  "resolution": "720p",\n  "ratio": "9:16"\n}'
-    elif provider == "Seedance" and workflow == "Seedance Multimodal":
-        st.session_state["video_model_select"] = "dreamina-seedance-2-0-260128"
-        st.session_state["video_prompt"] = "Use the first-person POV framing from [Video 1] throughout, and use [Audio 1] as the background music throughout. First-person POV fruit tea promotional ad."
-        st.session_state["video_images_text"] = "https://ark-doc.tos-ap-southeast-1.bytepluses.com/doc_image/r2v_tea_pic1.jpg\nhttps://ark-doc.tos-ap-southeast-1.bytepluses.com/doc_image/r2v_tea_pic2.jpg"
-        st.session_state["video_audios_text"] = "https://ark-doc.tos-ap-southeast-1.bytepluses.com/doc_audio/r2v_tea_audio1.mp3"
-        st.session_state["video_videos_text"] = "https://ark-doc.tos-ap-southeast-1.bytepluses.com/doc_video/r2v_tea_video1.mp4"
-        st.session_state["video_size"] = "1080P"
-        st.session_state["video_duration"] = 10
-        st.session_state["video_metadata_json"] = '{\n  "duration": 10,\n  "resolution": "1080p"\n}'
-    elif provider == "Happyhorse" and workflow == "Text to Video":
-        st.session_state["video_model_select"] = "happyhorse-1.0-t2v"
-        st.session_state["video_prompt"] = "An astronaut cat dances on the moon, sci-fi style, high definition."
-        st.session_state["video_size"] = "1920*1080"
-        st.session_state["video_duration"] = 5
-        st.session_state["video_metadata_json"] = "{}"
-    elif provider == "Happyhorse" and workflow == "Image to Video":
-        st.session_state["video_model_select"] = "happyhorse-1.0-i2v"
-        st.session_state["video_prompt"] = "Make the cat in the picture move naturally and smoothly."
-        st.session_state["video_input_reference"] = "https://example.com/images/cat.png"
-        st.session_state["video_size"] = "720P"
-        st.session_state["video_duration"] = 5
-        st.session_state["video_metadata_json"] = "{}"
-
-
-def _split_url_lines(raw_text: str) -> list[str]:
-    return [line.strip() for line in raw_text.splitlines() if line.strip()]
-
-
-def _parse_metadata_json(raw_text: str) -> dict[str, object]:
-    text = raw_text.strip()
-    if not text:
-        return {}
-    parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise ValueError("metadata 必须是 JSON 对象")
-    return parsed
 
 
 def _strip_json_comments(raw_text: str) -> str:
@@ -229,6 +174,25 @@ def _parse_json_value(raw_text: str, label: str) -> object | None:
         raise ValueError(f"{label} JSON 解析失败: {exc}") from exc
 
 
+def _textarea_height(raw_text: str, min_height: int = 96, max_height: int = 520) -> int:
+    lines = raw_text.splitlines() or [""]
+    visual_lines = 0
+    for line in lines:
+        visual_lines += max(1, (len(line) // 96) + 1)
+    return max(min_height, min(max_height, visual_lines * 22 + 42))
+
+
+def _dynamic_text_area(label: str, key: str, default: str = "", min_height: int = 96, max_height: int = 520) -> str:
+    if key not in st.session_state:
+        st.session_state[key] = default
+    current = str(st.session_state.get(key, ""))
+    return st.text_area(
+        label,
+        key=key,
+        height=_textarea_height(current, min_height=min_height, max_height=max_height),
+    )
+
+
 def _get_by_path(payload: object, path: str) -> object:
     current = payload
     normalized = path.strip()
@@ -272,6 +236,12 @@ def _extract_generic_task_info(
     }
 
 
+def _extract_model_from_payload(payload: object) -> str:
+    if isinstance(payload, dict) and isinstance(payload.get("model"), str) and payload["model"].strip():
+        return payload["model"].strip()
+    return "custom"
+
+
 def _render_response_json(raw_value: object) -> str:
     return json.dumps(raw_value, ensure_ascii=False, indent=2)
 
@@ -305,14 +275,42 @@ def _render_concurrency_poll_responses(rows: list[dict[str, object]], title: str
 
 
 def _render_generic_video_module(base_url: str, api_key: str) -> None:
-    st.markdown("#### 通用 HTTP 视频任务测试")
     st.caption("默认按 TokenRouter 视频接口填充，也可手动改成任意异步视频生成 HTTP 接口。字段路径支持 `data.task_id` 或 `data.items[0].url` 这类写法。")
 
-    _ensure_tokenrouter_generic_defaults(api_key)
+    _ensure_tokenrouter_generic_defaults(api_key, base_url)
 
     if st.button("一键填充 TokenRouter 默认参数", width="stretch", key="fill_tokenrouter_video_defaults_btn"):
         _apply_tokenrouter_generic_defaults(api_key)
         st.rerun()
+
+    template_options = template_names("video")
+    if template_options:
+        provider_col, apply_col = st.columns([2, 1])
+        with provider_col:
+            selected_template = st.selectbox("供应商模板", options=template_options, key="generic_video_provider_template")
+        with apply_col:
+            st.write("")
+            if st.button("应用模板", width="stretch", key="apply_video_provider_template_btn"):
+                template = render_template(
+                    selected_template,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=str(TOKENROUTER_DEFAULT_BODY["model"]),
+                    prompt=str(TOKENROUTER_DEFAULT_BODY["prompt"]),
+                )
+                st.session_state["generic_video_create_method"] = str(template.get("create_method", "POST"))
+                st.session_state["generic_video_create_url"] = str(template.get("create_url", TOKENROUTER_CREATE_URL))
+                st.session_state["generic_video_headers_json"] = dumps_json(template.get("headers", {}))
+                st.session_state["generic_video_body_json"] = dumps_json(template.get("body", {}))
+                st.session_state["generic_video_task_id_path"] = str(template.get("task_id_path", "task_id"))
+                st.session_state["generic_video_status_path"] = str(template.get("status_path", "data.status"))
+                st.session_state["generic_video_progress_path"] = str(template.get("progress_path", "data.progress"))
+                st.session_state["generic_video_result_url_path"] = str(template.get("result_url_path", "data.result_url"))
+                st.session_state["generic_video_poll_method"] = str(template.get("poll_method", "GET"))
+                st.session_state["generic_video_poll_url_template"] = str(template.get("poll_url_template", TOKENROUTER_POLL_URL_TEMPLATE))
+                st.session_state["generic_video_poll_headers_json"] = dumps_json(template.get("headers", {}))
+                st.session_state["generic_video_terminal_statuses"] = str(template.get("terminal_statuses", TOKENROUTER_DEFAULT_TERMINAL_STATUSES))
+                st.rerun()
 
     st.caption("JSON 输入支持 `//` 和 `/* ... */` 注释；最大轮询次数填 0 表示不限制。")
 
@@ -324,10 +322,30 @@ def _render_generic_video_module(base_url: str, api_key: str) -> None:
             key="generic_video_create_method",
         )
     with create_url_col:
-        create_url = st.text_input("创建请求 URL", key="generic_video_create_url")
+        create_url = _dynamic_text_area(
+            "创建请求 URL",
+            "generic_video_create_url",
+            TOKENROUTER_CREATE_URL,
+            min_height=68,
+            max_height=160,
+        ).strip()
 
-    headers_text = st.text_area("创建请求 Headers (JSON object)", height=120, key="generic_video_headers_json")
-    body_text = st.text_area("创建请求 Body (JSON)", height=180, key="generic_video_body_json")
+    headers_text = _dynamic_text_area(
+        "创建请求 Headers (JSON object)",
+        "generic_video_headers_json",
+        json.dumps(_tokenrouter_default_headers(api_key), ensure_ascii=False, indent=2),
+        min_height=100,
+        max_height=320,
+    )
+    default_body_text = json.dumps(TOKENROUTER_DEFAULT_BODY, ensure_ascii=False, indent=2)
+    st.session_state.setdefault("generic_video_body_json", default_body_text)
+    body_text = _dynamic_text_area(
+        "创建请求 Body (JSON)",
+        "generic_video_body_json",
+        default_body_text,
+        min_height=160,
+        max_height=620,
+    )
 
     field_col1, field_col2, field_col3, field_col4 = st.columns(4)
     with field_col1:
@@ -347,13 +365,27 @@ def _render_generic_video_module(base_url: str, api_key: str) -> None:
             key="generic_video_poll_method",
         )
     with poll_url_col:
-        poll_url_template = st.text_input("轮询 URL 模板", key="generic_video_poll_url_template")
+        poll_url_template = _dynamic_text_area(
+            "轮询 URL 模板",
+            "generic_video_poll_url_template",
+            TOKENROUTER_POLL_URL_TEMPLATE,
+            min_height=68,
+            max_height=160,
+        ).strip()
 
-    poll_headers_text = st.text_area("轮询 Headers (JSON object)", height=100, key="generic_video_poll_headers_json")
-    poll_body_text = st.text_area(
+    poll_headers_text = _dynamic_text_area(
+        "轮询 Headers (JSON object)",
+        "generic_video_poll_headers_json",
+        json.dumps(_tokenrouter_default_headers(api_key), ensure_ascii=False, indent=2),
+        min_height=100,
+        max_height=320,
+    )
+    poll_body_text = _dynamic_text_area(
         "轮询 Body 模板 (JSON，可选，支持 {task_id})",
-        height=100,
-        key="generic_video_poll_body_json",
+        "generic_video_poll_body_json",
+        "",
+        min_height=88,
+        max_height=420,
     )
 
     poll_col, interval_col, max_col, terminal_col = st.columns([1, 1, 1, 2])
@@ -378,83 +410,126 @@ def _render_generic_video_module(base_url: str, api_key: str) -> None:
             except Exception as exc:
                 st.error(str(exc))
                 return
+            prompt = body.get("prompt", "") if isinstance(body, dict) else ""
+            cases = [default_case("video", str(prompt or ""))]
+            created_count = 0
+            for index, case in enumerate(cases, start=1):
+                case_body = render_payload_template(body_text, case, _extract_model_from_payload(body))
+                create_request = {
+                    "method": create_method,
+                    "url": create_url,
+                    "headers": headers,
+                    "payload": case_body,
+                }
+                try:
+                    started_at = time.perf_counter()
+                    created = asyncio.run(request_video_json(create_method, create_url, headers, case_body))
+                    create_elapsed = round(time.perf_counter() - started_at, 3)
+                except Exception as exc:
+                    _log_video_request(
+                        mode="generic",
+                        phase="create",
+                        provider="Generic HTTP",
+                        workflow="Generic",
+                        request=create_request,
+                        response=None,
+                        elapsed_seconds=None,
+                        error=str(exc),
+                    )
+                    st.error(f"创建请求失败: {exc}")
+                    continue
 
-            create_request = {
-                "method": create_method,
-                "url": create_url,
-                "headers": headers,
-                "payload": body,
-            }
-            try:
-                started_at = time.perf_counter()
-                created = asyncio.run(request_video_json(create_method, create_url, headers, body))
-                create_elapsed = round(time.perf_counter() - started_at, 3)
-            except Exception as exc:
+                st.session_state["generic_video_create_response"] = _render_response_json(created)
+                info = _extract_generic_task_info(created, task_id_path, status_path, progress_path, result_url_path)
                 _log_video_request(
                     mode="generic",
                     phase="create",
                     provider="Generic HTTP",
                     workflow="Generic",
-                    request=create_request,
-                    response=None,
-                    elapsed_seconds=None,
-                    error=str(exc),
-                )
-                st.error(f"创建请求失败: {exc}")
-                return
-
-            st.session_state["generic_video_create_response"] = _render_response_json(created)
-            info = _extract_generic_task_info(created, task_id_path, status_path, progress_path, result_url_path)
-            _log_video_request(
-                mode="generic",
-                phase="create",
-                provider="Generic HTTP",
-                workflow="Generic",
-                task_id=info["task_id"],
-                status=info["status"] or "SUBMITTED",
-                request=create_request,
-                response=created,
-                elapsed_seconds=create_elapsed,
-                error="",
-            )
-            if info["task_id"]:
-                st.session_state["generic_video_task_id"] = info["task_id"]
-                st.success(f"创建成功，task_id: {info['task_id']}")
-            else:
-                st.warning("创建成功，但未按路径解析到 task_id。")
-
-            save_task_history(
-                source="video",
-                provider="Generic HTTP",
-                workflow="Generic",
-                base_url=create_url,
-                model="custom",
-                payload=created,
-                task_id=info["task_id"],
-                status=info["status"] or "SUBMITTED",
-                progress=info["progress"],
-                duration_seconds=create_elapsed,
-                result_url=info["result_url"],
-                result_urls=info["result_url"],
-            )
-
-            if auto_poll and info["task_id"]:
-                _poll_generic_video_task(
                     task_id=info["task_id"],
-                    poll_method=poll_method,
-                    poll_url_template=poll_url_template,
-                    poll_headers_text=poll_headers_text,
-                    poll_body_text=poll_body_text,
-                    task_id_path=task_id_path,
-                    status_path=status_path,
-                    progress_path=progress_path,
-                    result_url_path=result_url_path,
-                    terminal_statuses_text=terminal_statuses_text,
-                    poll_interval=int(poll_interval),
-                    poll_times=_normalize_poll_times(poll_times),
-                    model="custom",
-                    status_sink=None,
+                    status=info["status"] or "SUBMITTED",
+                    request=create_request,
+                    response=created,
+                    elapsed_seconds=create_elapsed,
+                    error="",
                 )
+                if info["task_id"]:
+                    st.session_state["generic_video_task_id"] = info["task_id"]
+                    created_count += 1
+                else:
+                    st.warning(f"第 {index} 条创建成功，但未按路径解析到 task_id。")
+
+                save_task_history(
+                    source="video",
+                    provider="Generic HTTP",
+                    workflow="Generic",
+                    base_url=create_url,
+                    model=_extract_model_from_payload(case_body),
+                    payload=created,
+                    task_id=info["task_id"],
+                    status=info["status"] or "SUBMITTED",
+                    progress=info["progress"],
+                    duration_seconds=create_elapsed,
+                    result_url=info["result_url"],
+                    result_urls=info["result_url"],
+                )
+                output_preview = _compact_response_preview(created, max_chars=4000)
+                check_status, check_error = evaluate_expected_checks(
+                    case,
+                    output_text=output_preview,
+                    output_count=1 if info["result_url"] else 0,
+                    payload=created,
+                )
+                row_status = "success" if info["task_id"] else "no_task_id"
+                if check_status == "fail" and row_status == "success":
+                    row_status = "check_failed"
+                append_result_rows(
+                    [
+                        {
+                            "timestamp": utc_now_iso(),
+                            "source": "video",
+                            "provider": "Generic HTTP",
+                            "base_url": create_url,
+                            "model": _extract_model_from_payload(case_body),
+                            **case_metadata(case),
+                            "status": row_status,
+                            "total_time": create_elapsed,
+                            "create_time": create_elapsed,
+                            "terminal_status": info["status"] or "SUBMITTED",
+                            "output_count": 1 if info["result_url"] else 0,
+                            "total_tokens": 0,
+                            "scenario": "generic_video_create",
+                            "concurrent": 1,
+                            "request_index": index,
+                            "input_text": json.dumps(case_body, ensure_ascii=False) if case_body is not None else "",
+                            "output_text": output_preview,
+                            "check_status": check_status,
+                            "check_error": check_error,
+                            "error": "" if info["task_id"] else "创建成功，但未按路径解析到 task_id",
+                            "start_at": utc_now_iso(),
+                            "end_at": utc_now_iso(),
+                        }
+                    ]
+                )
+
+                if auto_poll and info["task_id"]:
+                    _poll_generic_video_task(
+                        task_id=info["task_id"],
+                        poll_method=poll_method,
+                        poll_url_template=poll_url_template,
+                        poll_headers_text=poll_headers_text,
+                        poll_body_text=poll_body_text,
+                        task_id_path=task_id_path,
+                        status_path=status_path,
+                        progress_path=progress_path,
+                        result_url_path=result_url_path,
+                        terminal_statuses_text=terminal_statuses_text,
+                        poll_interval=int(poll_interval),
+                        poll_times=_normalize_poll_times(poll_times),
+                        model=_extract_model_from_payload(case_body),
+                        status_sink=None,
+                    )
+            st.success(f"创建完成：成功解析 task_id {created_count} / 总数 {len(cases)}")
 
     with query_col:
         st.text_input("task_id", key="generic_video_task_id")
@@ -558,6 +633,31 @@ def _render_generic_video_module(base_url: str, api_key: str) -> None:
                     result_urls=str(row.get("result_url") or ""),
                     error=str(row.get("error") or ""),
                 )
+                append_result_rows(
+                    [
+                        {
+                            "timestamp": utc_now_iso(),
+                            "source": "video",
+                            "provider": "Generic HTTP",
+                            "base_url": create_url,
+                            "model": "custom",
+                            "status": "success" if row.get("create_status") == "CREATED" else "error",
+                            "total_time": row.get("create_elapsed"),
+                            "create_time": row.get("create_elapsed"),
+                            "terminal_status": str(row.get("status") or row.get("create_status") or ""),
+                            "output_count": 1 if row.get("result_url") else 0,
+                            "total_tokens": 0,
+                            "scenario": "generic_video_create",
+                            "concurrent": int(concurrent),
+                            "request_index": row.get("request_index", ""),
+                            "input_text": json.dumps(body, ensure_ascii=False) if body is not None else "",
+                            "output_text": _compact_response_preview(created_payload, max_chars=4000),
+                            "error": str(row.get("error") or ""),
+                            "start_at": utc_now_iso(),
+                            "end_at": utc_now_iso(),
+                        }
+                    ]
+                )
 
             st.session_state["generic_video_concurrency_rows"] = rows
             status_placeholder.dataframe(_video_concurrency_status_rows(rows), width="stretch", hide_index=True)
@@ -626,6 +726,12 @@ def _render_generic_video_module(base_url: str, api_key: str) -> None:
         raw = st.session_state.get("generic_video_query_response", "")
         st.code(raw, language="json") if raw else st.caption("尚未轮询任务。")
 
+    with st.expander("视频任务状态历史列表（本地）"):
+        render_task_history("video")
+
+    with st.expander("视频产物文件浏览器"):
+        render_artifact_browser("video")
+
 
 def _terminal_statuses(raw_text: str) -> set[str]:
     return {item.strip().upper() for item in raw_text.split(",") if item.strip()}
@@ -674,7 +780,11 @@ def _poll_generic_video_task(
     terminal_statuses = _terminal_statuses(terminal_statuses_text)
     status_placeholder = status_sink if status_sink is not None else st.empty()
     response_placeholder = st.empty()
+    loop_started_at = time.monotonic()
     for index in range(poll_times):
+        if time.monotonic() - loop_started_at > MAX_POLL_DURATION_SECONDS:
+            status_placeholder.warning("轮询已达到 30 分钟保护上限，自动停止。")
+            break
         if poll_interval > 0 and index > 0:
             time.sleep(poll_interval)
         poll_request: dict[str, object] = {}
@@ -751,6 +861,32 @@ def _poll_generic_video_task(
             result_urls=info["result_url"],
             artifact_paths=artifact_path,
         )
+        append_result_rows(
+            [
+                {
+                    "timestamp": utc_now_iso(),
+                    "source": "video",
+                    "provider": "Generic HTTP",
+                    "base_url": poll_url_template,
+                    "model": model,
+                    "status": "success" if _is_terminal_success(info["status"]) else "running",
+                    "total_time": poll_elapsed,
+                    "poll_count": index + 1,
+                    "terminal_status": info["status"],
+                    "output_count": 1 if info["result_url"] else 0,
+                    "total_tokens": 0,
+                    "scenario": "generic_video_poll",
+                    "concurrent": 1,
+                    "request_index": index + 1,
+                    "input_text": task_id,
+                    "output_text": _compact_response_preview(queried, max_chars=4000),
+                    "artifact_paths": artifact_path,
+                    "error": "",
+                    "start_at": utc_now_iso(),
+                    "end_at": utc_now_iso(),
+                }
+            ]
+        )
         message = f"轮询状态: {info['status'] or 'UNKNOWN'} | 进度: {info['progress'] or 'N/A'}"
         status_placeholder.info(message)
         response_placeholder.code(_render_response_json(queried), language="json")
@@ -783,7 +919,11 @@ def _poll_generic_video_rows(
         st.error(str(exc))
         return
 
+    loop_started_at = time.monotonic()
     for _ in range(poll_times):
+        if time.monotonic() - loop_started_at > MAX_POLL_DURATION_SECONDS:
+            st.warning("并发轮询已达到 30 分钟保护上限，自动停止。")
+            break
         active_rows = [
             row
             for row in rows
@@ -890,6 +1030,32 @@ def _poll_generic_video_rows(
                 artifact_paths=artifact_path,
                 error=str(row.get("error") or ""),
             )
+            append_result_rows(
+                [
+                    {
+                        "timestamp": utc_now_iso(),
+                        "source": "video",
+                        "provider": "Generic HTTP",
+                        "base_url": poll_url_template,
+                        "model": "custom",
+                        "status": "success" if _is_terminal_success(info["status"]) else "running",
+                        "total_time": row.get("total_elapsed_seconds") or row.get("poll_elapsed"),
+                        "poll_count": "",
+                        "terminal_status": info["status"],
+                        "output_count": 1 if info["result_url"] else 0,
+                        "total_tokens": 0,
+                        "scenario": "generic_video_poll",
+                        "concurrent": len(rows),
+                        "request_index": row.get("request_index", ""),
+                        "input_text": task_id,
+                        "output_text": _compact_response_preview(queried, max_chars=4000),
+                        "artifact_paths": artifact_path,
+                        "error": str(row.get("error") or ""),
+                        "start_at": utc_now_iso(),
+                        "end_at": utc_now_iso(),
+                    }
+                ]
+            )
 
         st.session_state["generic_video_concurrency_rows"] = rows
         status_placeholder.dataframe(_video_concurrency_status_rows(rows), width="stretch", hide_index=True)
@@ -897,194 +1063,6 @@ def _poll_generic_video_rows(
         if response_placeholder is not None:
             with response_placeholder.container():
                 _render_concurrency_poll_responses(rows, "最近并发轮询返回参数")
-
-
-def _poll_compatible_video_rows(
-    rows: list[dict[str, object]],
-    base_url: str,
-    api_key: str,
-    provider: str,
-    workflow: str,
-    model: str,
-    poll_interval: int,
-    poll_times: int,
-    status_placeholder: object,
-    count_placeholder: object | None = None,
-    response_placeholder: object | None = None,
-    include_terminal: bool = False,
-) -> None:
-    terminal_status = {"SUCCESS", "SUCCEEDED", "FAILURE", "FAILED", "CANCELLED", "CANCELED"}
-    for _ in range(poll_times):
-        active_task_ids = [
-            str(row.get("task_id") or "")
-            for row in rows
-            if str(row.get("task_id") or "").strip()
-            and (include_terminal or str(row.get("status") or "").upper() not in terminal_status)
-        ]
-        if not active_task_ids:
-            break
-        if poll_interval > 0:
-            time.sleep(poll_interval)
-
-        queried_by_task_id = asyncio.run(
-            query_video_tasks_concurrently(base_url=base_url, api_key=api_key, task_ids=active_task_ids)
-        )
-
-        for row in rows:
-            task_id = str(row.get("task_id") or "")
-            if task_id not in queried_by_task_id:
-                continue
-            queried = queried_by_task_id[task_id]
-            if "error" in queried:
-                row["error"] = str(queried.get("error") or "")
-                row["poll_elapsed"] = queried.get("poll_elapsed", "")
-                row["status"] = "QUERY_FAILED"
-                row["query_response"] = queried
-                row["poll_response"] = _compact_response_preview(queried)
-                _refresh_total_elapsed([row])
-                _log_video_request(
-                    mode="openai_compatible",
-                    phase="poll",
-                    provider=provider,
-                    workflow=f"{workflow} / Concurrency",
-                    model=model,
-                    request_index=row.get("request_index", ""),
-                    task_id=task_id,
-                    status="QUERY_FAILED",
-                    request=queried.get("_request", {}),
-                    response=queried,
-                    elapsed_seconds=queried.get("poll_elapsed"),
-                    total_elapsed_seconds=row.get("total_elapsed_seconds"),
-                    error=str(queried.get("error") or ""),
-                )
-                save_task_history(
-                    source="video",
-                    provider=provider,
-                    workflow=f"{workflow} / Concurrency",
-                    base_url=base_url,
-                    model=model,
-                    task_id=task_id,
-                    status="QUERY_FAILED",
-                    duration_seconds=queried.get("poll_elapsed") if isinstance(queried.get("poll_elapsed"), (int, float)) else None,
-                    error=str(row.get("error") or ""),
-                )
-                continue
-
-            row["query_response"] = queried
-            row["poll_response"] = _compact_response_preview(queried)
-            row["poll_elapsed"] = queried.get("_poll_elapsed", "")
-            info = parse_task_info(queried)
-            row["status"] = info.get("status", "")
-            row["progress"] = info.get("progress", "")
-            row["result_url"] = info.get("result_url", "")
-            _refresh_total_elapsed([row])
-            _log_video_request(
-                mode="openai_compatible",
-                phase="poll",
-                provider=provider,
-                workflow=f"{workflow} / Concurrency",
-                model=model,
-                request_index=row.get("request_index", ""),
-                task_id=task_id,
-                status=info.get("status", ""),
-                progress=info.get("progress", ""),
-                request=queried.get("_request", {}),
-                response=queried,
-                elapsed_seconds=row.get("poll_elapsed"),
-                total_elapsed_seconds=row.get("total_elapsed_seconds"),
-                error="",
-            )
-
-            duration_seconds = _extract_video_generation_duration_seconds(queried)
-            if duration_seconds is None and isinstance(row.get("poll_elapsed"), (int, float)):
-                duration_seconds = float(row["poll_elapsed"])
-
-            artifact_path = ""
-            if (info.get("status") or "").upper() in {"SUCCESS", "SUCCEEDED"} and info.get("result_url"):
-                artifact_path = save_video_result_to_local(
-                    provider=provider,
-                    model=model,
-                    task_id=task_id,
-                    result_url=str(info.get("result_url", "")),
-                )
-            save_task_history(
-                source="video",
-                provider=provider,
-                workflow=f"{workflow} / Concurrency",
-                base_url=base_url,
-                model=model,
-                payload=queried,
-                task_id=task_id,
-                status=info.get("status", ""),
-                progress=info.get("progress", ""),
-                duration_seconds=duration_seconds,
-                result_url=info.get("result_url", ""),
-                result_urls=info.get("result_url", ""),
-                artifact_paths=artifact_path,
-                error=str(row.get("error") or ""),
-            )
-
-        st.session_state["video_concurrency_rows"] = rows
-        status_placeholder.dataframe(_video_concurrency_status_rows(rows), width="stretch", hide_index=True)
-        _render_status_counts(rows, count_placeholder)
-        if response_placeholder is not None:
-            with response_placeholder.container():
-                _render_concurrency_poll_responses(rows, "最近并发轮询返回参数")
-
-
-def _extract_video_generation_duration_seconds(payload: object) -> float | None:
-    if not isinstance(payload, dict):
-        return None
-    data = payload.get("data")
-    if not isinstance(data, dict):
-        return None
-    created_at = data.get("created_at")
-    updated_at = data.get("updated_at")
-    if isinstance(created_at, (int, float)) and isinstance(updated_at, (int, float)) and updated_at >= created_at:
-        return round(float(updated_at - created_at), 3)
-    return None
-
-
-def _build_video_payload(
-    selected_model: str,
-    prompt: str,
-    size: str,
-    duration: int,
-    metadata_input: str,
-    image_input: str,
-    first_frame_image: str,
-    input_reference: str,
-    images_text: str,
-    audios_text: str,
-    videos_text: str,
-) -> dict[str, object]:
-    metadata = _parse_metadata_json(metadata_input)
-    payload: dict[str, object] = {
-        "model": selected_model,
-        "prompt": prompt,
-        "size": size,
-        "duration": int(duration),
-    }
-
-    if metadata:
-        payload["metadata"] = metadata
-    if image_input.strip():
-        payload["image"] = image_input.strip()
-    if first_frame_image.strip():
-        payload["first_frame_image"] = first_frame_image.strip()
-    if input_reference.strip():
-        payload["input_reference"] = input_reference.strip()
-
-    images = _split_url_lines(images_text)
-    audios = _split_url_lines(audios_text)
-    videos = _split_url_lines(videos_text)
-    if images:
-        payload["images"] = images
-    if audios:
-        payload["audios"] = audios
-    if videos:
-        payload["videos"] = videos
-    return payload
 
 
 def _refresh_total_elapsed(rows: list[dict[str, object]]) -> None:
@@ -1161,645 +1139,6 @@ def _render_status_counts(rows: list[dict[str, object]], placeholder: object | N
 
 def render_video_module(base_url: str, api_key: str, available_models: list[str], model_catalog: dict[str, list[str]]) -> None:
     st.subheader("视频模型测试")
-    st.caption("支持通用 HTTP 视频任务测试，也保留 OpenAI 兼容视频接口快捷测试。")
+    st.caption("通用 HTTP 视频任务测试，支持异步创建、轮询、并发、状态历史和本地产物浏览。")
 
     _render_generic_video_module(base_url, api_key)
-
-    st.divider()
-    st.markdown("#### OpenAI 兼容快捷模式")
-    st.caption("默认使用 POST /v1/video/generations 与 GET /v1/video/generations/{task_id}。")
-
-    provider = st.selectbox(
-        "Provider",
-        options=["Kling", "Hailuo", "Seedance", "Happyhorse", "Custom"],
-        key="video_provider",
-    )
-
-    default_models = {
-        "Kling": ["kling-v3", "kling-v2-6"],
-        "Hailuo": ["MiniMax-Hailuo-2.3", "I2V-01"],
-        "Seedance": ["doubao-seedance-1-0-lite-t2v", "doubao-seedance-1-0-lite-i2v", "dreamina-seedance-2-0-260128"],
-        "Happyhorse": ["happyhorse-1.0-t2v", "happyhorse-1.0-i2v"],
-        "Custom": [],
-    }
-
-    workflow = st.radio(
-        "工作流",
-        options=["Text to Video", "Image to Video", "Seedance Multimodal"],
-        key="video_workflow",
-    )
-
-    if st.button("一键填充官方示例参数", width="stretch", key="fill_video_example_btn"):
-        _apply_video_official_example(provider, workflow)
-        st.rerun()
-
-    preferred_video_models = model_catalog.get("video", []) if isinstance(model_catalog, dict) else []
-    model_options = preferred_video_models[:] if preferred_video_models else (available_models[:] if available_models else [])
-    for candidate in default_models.get(provider, []):
-        if candidate not in model_options:
-            model_options.append(candidate)
-    if not model_options:
-        model_options = ["kling-v3"]
-
-    selected_model = st.selectbox("视频模型", options=model_options, key="video_model_select")
-    prompt = st.text_area(
-        "视频 Prompt",
-        height=110,
-        key="video_prompt",
-    )
-
-    size = st.text_input("size", key="video_size")
-    duration = st.number_input("duration (seconds)", min_value=1, max_value=30, step=1, key="video_duration")
-
-    image_input = st.text_input("image (Kling 常用)", key="video_image")
-    first_frame_image = st.text_input("first_frame_image (Hailuo 常用)", key="video_first_frame_image")
-    input_reference = st.text_input("input_reference (Happyhorse 常用)", key="video_input_reference")
-
-    images_text = st.text_area(
-        "images (Seedance 等，多行 URL)",
-        height=80,
-        key="video_images_text",
-    )
-    audios_text = st.text_area("audios (多行 URL)", height=60, key="video_audios_text")
-    videos_text = st.text_area("videos (多行 URL)", height=60, key="video_videos_text")
-
-    default_metadata = {
-        "Kling": '{\n  "mode": "pro",\n  "aspect_ratio": "16:9",\n  "sound": "on"\n}',
-        "Hailuo": "{}",
-        "Seedance": '{\n  "duration": 5,\n  "resolution": "720p",\n  "ratio": "16:9"\n}',
-        "Happyhorse": "{}",
-        "Custom": "{}",
-    }
-    if not st.session_state.get("video_metadata_json", "").strip():
-        st.session_state["video_metadata_json"] = default_metadata.get(provider, "{}")
-    metadata_input = st.text_area(
-        "metadata (JSON object)",
-        height=140,
-        key="video_metadata_json",
-    )
-
-    poll_col, interval_col, max_col = st.columns([1, 1, 1])
-    with poll_col:
-        auto_poll = st.checkbox("创建后自动轮询", key="video_auto_poll")
-    with interval_col:
-        poll_interval = st.number_input("轮询间隔(秒)", min_value=1, max_value=30, step=1, key="video_poll_interval")
-    with max_col:
-        poll_times = st.number_input("最大轮询次数(0=不限制)", min_value=0, max_value=10000, step=1, key="video_poll_times")
-
-    create_col, query_col = st.columns(2)
-
-    with create_col:
-        if st.button("创建视频任务", type="primary", width="stretch", key="create_video_task_btn"):
-            if not base_url.strip():
-                st.error("请先填写 Base URL")
-                return
-            if not api_key.strip():
-                st.error("请先填写 API Key")
-                return
-            if not selected_model.strip():
-                st.error("视频模型不能为空")
-                return
-            if not prompt.strip():
-                st.error("Prompt 不能为空")
-                return
-
-            try:
-                payload = _build_video_payload(
-                    selected_model=selected_model,
-                    prompt=prompt,
-                    size=size,
-                    duration=int(duration),
-                    metadata_input=metadata_input,
-                    image_input=image_input,
-                    first_frame_image=first_frame_image,
-                    input_reference=input_reference,
-                    images_text=images_text,
-                    audios_text=audios_text,
-                    videos_text=videos_text,
-                )
-            except Exception as exc:
-                st.error(f"metadata JSON 解析失败: {exc}")
-                return
-
-            create_request = {
-                "method": "POST",
-                "url": f"{base_url.strip().rstrip('/')}/v1/video/generations",
-                "headers": {
-                    "Authorization": f"Bearer {api_key.strip()}",
-                    "Content-Type": "application/json",
-                },
-                "payload": payload,
-            }
-            with st.spinner("正在创建视频任务..."):
-                try:
-                    started_at = time.perf_counter()
-                    created = asyncio.run(create_video_task(base_url=base_url, api_key=api_key, payload=payload))
-                    create_elapsed = round(time.perf_counter() - started_at, 3)
-                except Exception as exc:
-                    _log_video_request(
-                        mode="openai_compatible",
-                        phase="create",
-                        provider=provider,
-                        workflow=workflow,
-                        model=selected_model,
-                        request=create_request,
-                        response=None,
-                        elapsed_seconds=None,
-                        error=str(exc),
-                    )
-                    st.error(f"创建失败: {exc}")
-                    return
-
-            st.session_state["video_create_response"] = json.dumps(created, ensure_ascii=False, indent=2)
-            task_id = parse_task_id(created)
-            _log_video_request(
-                mode="openai_compatible",
-                phase="create",
-                provider=provider,
-                workflow=workflow,
-                model=selected_model,
-                task_id=task_id,
-                status="SUBMITTED",
-                progress="0%",
-                request=create_request,
-                response=created,
-                elapsed_seconds=create_elapsed,
-                error="",
-            )
-            if task_id:
-                st.session_state["video_task_id"] = task_id
-                st.success(f"创建成功，task_id: {task_id}")
-            else:
-                st.warning("创建成功，但未解析到 task_id，请查看原始响应。")
-
-            save_task_history(
-                source="video",
-                provider=provider,
-                workflow=workflow,
-                base_url=base_url,
-                model=selected_model,
-                payload=created,
-                task_id=task_id,
-                status="SUBMITTED",
-                progress="0%",
-                duration_seconds=create_elapsed,
-            )
-
-            if auto_poll and task_id:
-                terminal_status = {"SUCCESS", "FAILURE"}
-                current_payload = {}
-                poll_status_placeholder = st.empty()
-                poll_response_placeholder = st.empty()
-                for _ in range(_normalize_poll_times(poll_times)):
-                    poll_request = {
-                        "method": "GET",
-                        "url": f"{base_url.strip().rstrip('/')}/v1/video/generations/{task_id}",
-                        "headers": {
-                            "Authorization": f"Bearer {api_key.strip()}",
-                            "Content-Type": "application/json",
-                        },
-                        "payload": None,
-                    }
-                    try:
-                        poll_started = time.perf_counter()
-                        current_payload = asyncio.run(query_video_task(base_url=base_url, api_key=api_key, task_id=task_id))
-                        poll_elapsed = round(time.perf_counter() - poll_started, 3)
-                    except Exception as exc:
-                        _log_video_request(
-                            mode="openai_compatible",
-                            phase="poll",
-                            provider=provider,
-                            workflow=workflow,
-                            model=selected_model,
-                            task_id=task_id,
-                            request=poll_request,
-                            response=None,
-                            elapsed_seconds=None,
-                            error=str(exc),
-                        )
-                        poll_status_placeholder.error(f"自动轮询失败: {exc}")
-                        break
-                    st.session_state["video_query_response"] = json.dumps(current_payload, ensure_ascii=False, indent=2)
-                    info = parse_task_info(current_payload)
-                    _log_video_request(
-                        mode="openai_compatible",
-                        phase="poll",
-                        provider=provider,
-                        workflow=workflow,
-                        model=selected_model,
-                        task_id=task_id,
-                        status=info.get("status", ""),
-                        progress=info.get("progress", ""),
-                        request=poll_request,
-                        response=current_payload,
-                        elapsed_seconds=poll_elapsed,
-                        error="",
-                    )
-                    duration_seconds = _extract_video_generation_duration_seconds(current_payload) or poll_elapsed
-                    artifact_path = ""
-                    if (info.get("status") or "").upper() in {"SUCCESS", "SUCCEEDED"} and info.get("result_url"):
-                        artifact_path = save_video_result_to_local(
-                            provider=provider,
-                            model=selected_model,
-                            task_id=task_id,
-                            result_url=str(info.get("result_url", "")),
-                        )
-                    save_task_history(
-                        source="video",
-                        provider=provider,
-                        workflow=workflow,
-                        base_url=base_url,
-                        model=selected_model,
-                        payload=current_payload,
-                        task_id=task_id,
-                        status=info.get("status", ""),
-                        progress=info.get("progress", ""),
-                        duration_seconds=duration_seconds,
-                        result_url=info.get("result_url", ""),
-                        result_urls=info.get("result_url", ""),
-                        artifact_paths=artifact_path,
-                    )
-                    poll_status_placeholder.info(f"轮询状态: {info.get('status') or 'UNKNOWN'} | 进度: {info.get('progress') or 'N/A'}")
-                    poll_response_placeholder.code(json.dumps(current_payload, ensure_ascii=False, indent=2), language="json")
-                    if (info.get("status") or "").upper() in terminal_status:
-                        break
-                    time.sleep(int(poll_interval))
-
-    with query_col:
-        st.text_input("task_id", key="video_task_id")
-        if st.button("查询视频任务", width="stretch", key="query_video_task_btn"):
-            if not base_url.strip():
-                st.error("请先填写 Base URL")
-                return
-            if not api_key.strip():
-                st.error("请先填写 API Key")
-                return
-            task_id = st.session_state.get("video_task_id", "").strip()
-            if not task_id:
-                st.error("请先输入 task_id")
-                return
-
-            query_request = {
-                "method": "GET",
-                "url": f"{base_url.strip().rstrip('/')}/v1/video/generations/{task_id}",
-                "headers": {
-                    "Authorization": f"Bearer {api_key.strip()}",
-                    "Content-Type": "application/json",
-                },
-                "payload": None,
-            }
-            with st.spinner("正在查询任务..."):
-                try:
-                    query_started = time.perf_counter()
-                    queried = asyncio.run(query_video_task(base_url=base_url, api_key=api_key, task_id=task_id))
-                    query_elapsed = round(time.perf_counter() - query_started, 3)
-                except Exception as exc:
-                    _log_video_request(
-                        mode="openai_compatible",
-                        phase="poll",
-                        provider=provider,
-                        workflow=workflow,
-                        model=selected_model,
-                        task_id=task_id,
-                        request=query_request,
-                        response=None,
-                        elapsed_seconds=None,
-                        error=str(exc),
-                    )
-                    st.error(f"查询失败: {exc}")
-                    return
-            st.session_state["video_query_response"] = json.dumps(queried, ensure_ascii=False, indent=2)
-            info = parse_task_info(queried)
-            _log_video_request(
-                mode="openai_compatible",
-                phase="poll",
-                provider=provider,
-                workflow=workflow,
-                model=selected_model,
-                task_id=task_id,
-                status=info.get("status", ""),
-                progress=info.get("progress", ""),
-                request=query_request,
-                response=queried,
-                elapsed_seconds=query_elapsed,
-                error="",
-            )
-            duration_seconds = _extract_video_generation_duration_seconds(queried) or query_elapsed
-            artifact_path = ""
-            if (info.get("status") or "").upper() in {"SUCCESS", "SUCCEEDED"} and info.get("result_url"):
-                artifact_path = save_video_result_to_local(
-                    provider=provider,
-                    model=selected_model,
-                    task_id=task_id,
-                    result_url=str(info.get("result_url", "")),
-                )
-            save_task_history(
-                source="video",
-                provider=provider,
-                workflow=workflow,
-                base_url=base_url,
-                model=selected_model,
-                payload=queried,
-                task_id=task_id,
-                status=info.get("status", ""),
-                progress=info.get("progress", ""),
-                duration_seconds=duration_seconds,
-                result_url=info.get("result_url", ""),
-                result_urls=info.get("result_url", ""),
-                artifact_paths=artifact_path,
-            )
-            if info.get("status"):
-                st.success(f"状态: {info['status']} | 进度: {info.get('progress') or 'N/A'}")
-            if info.get("result_url"):
-                st.markdown(f"result_url: {info['result_url']}")
-
-    with st.expander("视频并发测试", expanded=False):
-        st.caption("使用当前表单参数并发创建多个视频任务，并可并发轮询展示每个任务状态。")
-        concurrency_col, poll_toggle_col, poll_interval_col, poll_times_col = st.columns([1, 1, 1, 1])
-        with concurrency_col:
-            video_concurrent = st.number_input(
-                "并发数",
-                min_value=1,
-                max_value=50,
-                value=3,
-                step=1,
-                key="video_concurrent_count",
-            )
-        with poll_toggle_col:
-            concurrency_auto_poll = st.checkbox("并发创建后轮询", value=True, key="video_concurrent_auto_poll")
-        with poll_interval_col:
-            concurrency_poll_interval = st.number_input(
-                "并发轮询间隔(秒)",
-                min_value=1,
-                max_value=60,
-                value=5,
-                step=1,
-                key="video_concurrent_poll_interval",
-            )
-        with poll_times_col:
-            concurrency_poll_times = st.number_input(
-                "并发最大轮询次数(0=不限制)",
-                min_value=0,
-                max_value=10000,
-                step=1,
-                key="video_concurrent_poll_times",
-            )
-
-        status_placeholder = st.empty()
-        count_placeholder = st.empty()
-        response_placeholder = st.empty()
-        if st.button("开始视频并发测试", type="primary", width="stretch", key="start_video_concurrency_btn"):
-            if not base_url.strip():
-                st.error("请先填写 Base URL")
-                return
-            if not api_key.strip():
-                st.error("请先填写 API Key")
-                return
-            if not selected_model.strip():
-                st.error("视频模型不能为空")
-                return
-            if not prompt.strip():
-                st.error("Prompt 不能为空")
-                return
-
-            try:
-                payload = _build_video_payload(
-                    selected_model=selected_model,
-                    prompt=prompt,
-                    size=size,
-                    duration=int(duration),
-                    metadata_input=metadata_input,
-                    image_input=image_input,
-                    first_frame_image=first_frame_image,
-                    input_reference=input_reference,
-                    images_text=images_text,
-                    audios_text=audios_text,
-                    videos_text=videos_text,
-                )
-            except Exception as exc:
-                st.error(f"metadata JSON 解析失败: {exc}")
-                return
-
-            terminal_status = {"SUCCESS", "SUCCEEDED", "FAILURE", "FAILED", "CANCELLED", "CANCELED"}
-            with st.spinner("正在并发创建视频任务..."):
-                rows = asyncio.run(
-                    create_video_tasks_concurrently(
-                        base_url=base_url,
-                        api_key=api_key,
-                        payload=payload,
-                        concurrent=int(video_concurrent),
-                    )
-                )
-
-            _refresh_total_elapsed(rows)
-            for row in rows:
-                task_id = str(row.get("task_id") or "")
-                _log_video_request(
-                    mode="openai_compatible",
-                    phase="create",
-                    provider=provider,
-                    workflow=f"{workflow} / Concurrency",
-                    model=selected_model,
-                    request_index=row.get("request_index", ""),
-                    task_id=task_id,
-                    status=str(row.get("status") or row.get("create_status") or ""),
-                    progress=str(row.get("progress") or ""),
-                    request=row.get("create_request", {}),
-                    response=row.get("create_response") if isinstance(row.get("create_response"), dict) else {},
-                    elapsed_seconds=row.get("create_elapsed"),
-                    total_elapsed_seconds=row.get("total_elapsed_seconds"),
-                    error=str(row.get("error") or ""),
-                )
-                history_task_id = task_id or f"video_concurrency_{int(time.time())}_{row.get('request_index', '')}"
-                save_task_history(
-                    source="video",
-                    provider=provider,
-                    workflow=f"{workflow} / Concurrency",
-                    base_url=base_url,
-                    model=selected_model,
-                    payload=row.get("create_response") if isinstance(row.get("create_response"), dict) else None,
-                    task_id=history_task_id,
-                    status=str(row.get("status") or row.get("create_status") or ""),
-                    progress=str(row.get("progress") or ""),
-                    duration_seconds=row.get("create_elapsed") if isinstance(row.get("create_elapsed"), (int, float)) else None,
-                    error=str(row.get("error") or ""),
-                )
-
-            st.session_state["video_concurrency_rows"] = rows
-            status_placeholder.dataframe(_video_concurrency_status_rows(rows), width="stretch", hide_index=True)
-            _render_status_counts(rows, count_placeholder)
-
-            if concurrency_auto_poll:
-                for _ in range(_normalize_poll_times(concurrency_poll_times)):
-                    active_task_ids = [
-                        str(row.get("task_id") or "")
-                        for row in rows
-                        if str(row.get("task_id") or "").strip()
-                        and str(row.get("status") or "").upper() not in terminal_status
-                    ]
-                    if not active_task_ids:
-                        break
-
-                    time.sleep(int(concurrency_poll_interval))
-                    queried_by_task_id = asyncio.run(
-                        query_video_tasks_concurrently(base_url=base_url, api_key=api_key, task_ids=active_task_ids)
-                    )
-
-                    for row in rows:
-                        task_id = str(row.get("task_id") or "")
-                        if task_id not in queried_by_task_id:
-                            continue
-                        queried = queried_by_task_id[task_id]
-                        if "error" in queried:
-                            row["error"] = str(queried.get("error") or "")
-                            row["poll_elapsed"] = queried.get("poll_elapsed", "")
-                            row["status"] = "QUERY_FAILED"
-                            row["query_response"] = queried
-                            row["poll_response"] = _compact_response_preview(queried)
-                            _refresh_total_elapsed([row])
-                            _log_video_request(
-                                mode="openai_compatible",
-                                phase="poll",
-                                provider=provider,
-                                workflow=f"{workflow} / Concurrency",
-                                model=selected_model,
-                                request_index=row.get("request_index", ""),
-                                task_id=task_id,
-                                status="QUERY_FAILED",
-                                request=queried.get("_request", {}),
-                                response=queried,
-                                elapsed_seconds=queried.get("poll_elapsed"),
-                                total_elapsed_seconds=row.get("total_elapsed_seconds"),
-                                error=str(queried.get("error") or ""),
-                            )
-                            save_task_history(
-                                source="video",
-                                provider=provider,
-                                workflow=f"{workflow} / Concurrency",
-                                base_url=base_url,
-                                model=selected_model,
-                                task_id=task_id,
-                                status="QUERY_FAILED",
-                                duration_seconds=queried.get("poll_elapsed")
-                                if isinstance(queried.get("poll_elapsed"), (int, float))
-                                else None,
-                                error=str(row.get("error") or ""),
-                            )
-                            continue
-
-                        row["query_response"] = queried
-                        row["poll_response"] = _compact_response_preview(queried)
-                        row["poll_elapsed"] = queried.get("_poll_elapsed", "")
-                        info = parse_task_info(queried)
-                        row["status"] = info.get("status", "")
-                        row["progress"] = info.get("progress", "")
-                        row["result_url"] = info.get("result_url", "")
-                        _refresh_total_elapsed([row])
-                        _log_video_request(
-                            mode="openai_compatible",
-                            phase="poll",
-                            provider=provider,
-                            workflow=f"{workflow} / Concurrency",
-                            model=selected_model,
-                            request_index=row.get("request_index", ""),
-                            task_id=task_id,
-                            status=info.get("status", ""),
-                            progress=info.get("progress", ""),
-                            request=queried.get("_request", {}),
-                            response=queried,
-                            elapsed_seconds=row.get("poll_elapsed"),
-                            total_elapsed_seconds=row.get("total_elapsed_seconds"),
-                            error="",
-                        )
-
-                        duration_seconds = _extract_video_generation_duration_seconds(queried)
-                        if duration_seconds is None and isinstance(row.get("poll_elapsed"), (int, float)):
-                            duration_seconds = float(row["poll_elapsed"])
-
-                        artifact_path = ""
-                        if (info.get("status") or "").upper() in {"SUCCESS", "SUCCEEDED"} and info.get("result_url"):
-                            artifact_path = save_video_result_to_local(
-                                provider=provider,
-                                model=selected_model,
-                                task_id=task_id,
-                                result_url=str(info.get("result_url", "")),
-                            )
-                        save_task_history(
-                            source="video",
-                            provider=provider,
-                            workflow=f"{workflow} / Concurrency",
-                            base_url=base_url,
-                            model=selected_model,
-                            payload=queried,
-                            task_id=task_id,
-                            status=info.get("status", ""),
-                            progress=info.get("progress", ""),
-                            duration_seconds=duration_seconds,
-                            result_url=info.get("result_url", ""),
-                            result_urls=info.get("result_url", ""),
-                            artifact_paths=artifact_path,
-                            error=str(row.get("error") or ""),
-                        )
-
-                    st.session_state["video_concurrency_rows"] = rows
-                    status_placeholder.dataframe(_video_concurrency_status_rows(rows), width="stretch", hide_index=True)
-                    _render_status_counts(rows, count_placeholder)
-                    with response_placeholder.container():
-                        _render_concurrency_poll_responses(rows, "最近并发轮询返回参数")
-
-            completed = sum(1 for row in rows if str(row.get("status") or "").upper() in {"SUCCESS", "SUCCEEDED"})
-            failed = sum(
-                1
-                for row in rows
-                if str(row.get("status") or row.get("create_status") or "").upper() in {"FAILURE", "FAILED"}
-                or bool(row.get("error"))
-            )
-            status_summary = ", ".join(f"{item['status']}={item['count']}" for item in _status_counts(rows))
-            st.success(f"并发测试已完成：成功 {completed} / 失败 {failed} / 总数 {len(rows)} | {status_summary}")
-
-        if st.button("手动轮询所有任务一次", width="stretch", key="video_concurrent_poll_once_btn"):
-            rows = st.session_state.get("video_concurrency_rows", [])
-            if not rows:
-                st.warning("暂无并发任务可轮询。")
-            else:
-                _poll_compatible_video_rows(
-                    rows=rows,
-                    base_url=base_url,
-                    api_key=api_key,
-                    provider=provider,
-                    workflow=workflow,
-                    model=selected_model,
-                    poll_interval=0,
-                    poll_times=1,
-                    status_placeholder=status_placeholder,
-                    count_placeholder=count_placeholder,
-                    response_placeholder=response_placeholder,
-                    include_terminal=True,
-                )
-
-        existing_rows = st.session_state.get("video_concurrency_rows", [])
-        if existing_rows:
-            status_placeholder.dataframe(_video_concurrency_status_rows(existing_rows), width="stretch", hide_index=True)
-            _render_status_counts(existing_rows, count_placeholder)
-            with response_placeholder.container():
-                _render_concurrency_poll_responses(existing_rows, "最近并发轮询返回参数")
-
-    with st.expander("创建任务原始响应 JSON"):
-        create_raw = st.session_state.get("video_create_response", "")
-        if create_raw:
-            st.code(create_raw, language="json")
-        else:
-            st.caption("尚未创建任务。")
-
-    with st.expander("查询任务原始响应 JSON"):
-        query_raw = st.session_state.get("video_query_response", "")
-        if query_raw:
-            st.code(query_raw, language="json")
-        else:
-            st.caption("尚未查询任务。")
-
-    with st.expander("视频任务状态历史列表（本地）"):
-        render_task_history("video")
-
-    with st.expander("视频产物文件浏览器"):
-        render_artifact_browser("video")

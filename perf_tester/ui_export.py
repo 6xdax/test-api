@@ -35,12 +35,14 @@ def _build_report_zip(files: dict[str, pd.DataFrame]) -> bytes:
 
 
 def _build_model_summary(frame: pd.DataFrame) -> pd.DataFrame:
-    """按 base_url + model 聚合，返回 TTFT / Token/s / Total Time 的 Avg/P50/P99 及成功率。"""
+    """按 source + base_url + model 聚合多模态性能指标。"""
     if frame.empty:
         return pd.DataFrame()
 
     source = add_token_rate_column(frame.copy())
-    for col in ["ttft", "token/s", "total_time"]:
+    if "source" not in source.columns:
+        source["source"] = "text"
+    for col in ["ttft", "token/s", "total_time", "create_time", "output_count", "poll_count"]:
         if col in source.columns:
             source[col] = pd.to_numeric(source[col], errors="coerce")
 
@@ -48,7 +50,7 @@ def _build_model_summary(frame: pd.DataFrame) -> pd.DataFrame:
     source["is_success"] = source["status"].eq("success") if "status" in source.columns else False
 
     rows: list[dict[str, object]] = []
-    for (base_url_clean, model), group in source.groupby(["base_url_clean", "model"], sort=True):
+    for (source_name, base_url_clean, model), group in source.groupby(["source", "base_url_clean", "model"], sort=True):
         success_group = group[group["is_success"]]
 
         def avg(field: str) -> float | None:
@@ -64,6 +66,7 @@ def _build_model_summary(frame: pd.DataFrame) -> pd.DataFrame:
         success_rate = success_count / total * 100.0 if total else 0.0
         rows.append(
             {
+                "Source": str(source_name),
                 "Base URL": base_url_clean,
                 "Model": str(model),
                 "Requests": total,
@@ -78,9 +81,34 @@ def _build_model_summary(frame: pd.DataFrame) -> pd.DataFrame:
                 "Total Time Avg": avg("total_time"),
                 "Total Time P50": pct("total_time", 0.50),
                 "Total Time P99": pct("total_time", 0.99),
+                "Create Time Avg": avg("create_time"),
+                "Create Time P50": pct("create_time", 0.50),
+                "Create Time P99": pct("create_time", 0.99),
+                "Output Count Avg": avg("output_count"),
             }
         )
     return pd.DataFrame(rows)
+
+
+def _build_failure_samples(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty or "status" not in frame.columns:
+        return pd.DataFrame()
+    failed = frame[~frame["status"].astype(str).eq("success")].copy()
+    columns = [
+        "timestamp",
+        "source",
+        "base_url",
+        "model",
+        "case_id",
+        "case_name",
+        "status",
+        "scenario",
+        "error",
+    ]
+    for column in columns:
+        if column not in failed.columns:
+            failed[column] = ""
+    return failed[columns]
 
 
 def _round_df(frame: pd.DataFrame) -> pd.DataFrame:
@@ -103,7 +131,15 @@ def _render_comparison_charts(summary_df: pd.DataFrame) -> None:
         return
 
     summary_df = summary_df.copy()
-    summary_df["Model | Base URL"] = summary_df["Model"].astype(str) + " | " + summary_df["Base URL"].astype(str)
+    if "Source" not in summary_df.columns:
+        summary_df["Source"] = "text"
+    summary_df["Model | Base URL"] = (
+        summary_df["Source"].astype(str)
+        + " | "
+        + summary_df["Model"].astype(str)
+        + " | "
+        + summary_df["Base URL"].astype(str)
+    )
 
     def chart_height(row_count: int) -> int:
         # 为长模型名预留空间，降低标签被截断为省略号的概率。
@@ -114,10 +150,12 @@ def _render_comparison_charts(summary_df: pd.DataFrame) -> None:
         ("TTFT Avg", "TTFT 平均值（秒）", ".4f"),
         ("Token/s Avg", "生成速率平均值（token/s）", ".3f"),
         ("Total Time Avg", "总耗时平均值（秒）", ".4f"),
+        ("Create Time Avg", "创建接口耗时平均值（秒）", ".4f"),
+        ("Output Count Avg", "平均产物数量", ".2f"),
     ]:
         if metric not in summary_df.columns:
             continue
-        plot_df = summary_df[["Model | Base URL", "Base URL", metric]].dropna(subset=[metric]).copy()
+        plot_df = summary_df[["Model | Base URL", "Base URL", "Source", metric]].dropna(subset=[metric]).copy()
         if plot_df.empty:
             continue
         plot_df[metric] = pd.to_numeric(plot_df[metric], errors="coerce")
@@ -133,7 +171,7 @@ def _render_comparison_charts(summary_df: pd.DataFrame) -> None:
                     sort="-x",
                     axis=alt.Axis(labelLimit=1200),
                 ),
-                color=alt.Color("Base URL:N", legend=alt.Legend(title="Base URL")),
+                color=alt.Color("Source:N", legend=alt.Legend(title="Source")),
                 tooltip=["Model | Base URL:N", alt.Tooltip(f"{metric}:Q", format=fmt)],
             )
             .properties(height=chart_height(len(plot_df)))
@@ -150,6 +188,7 @@ def _render_single_url_export(all_df: pd.DataFrame, base_urls: list[str]) -> Non
     detail_df = all_df[all_df["base_url"] == selected_url].copy()
 
     model_summary_df = _build_model_summary(detail_df)
+    failure_df = _build_failure_samples(detail_df)
 
     st.caption("预览：模型汇总")
     if not model_summary_df.empty:
@@ -169,6 +208,7 @@ def _render_single_url_export(all_df: pd.DataFrame, base_urls: list[str]) -> Non
         {
             "detail.csv": detail_df,
             "model_summary.csv": model_summary_df,
+            "failure_samples.csv": failure_df,
         }
     )
     st.download_button(
@@ -197,6 +237,7 @@ def _render_multi_url_export(all_df: pd.DataFrame, base_urls: list[str]) -> None
 
     detail_df = all_df[all_df["base_url"].isin(selected_urls)].copy()
     comparison_df = _build_model_summary(detail_df)
+    failure_df = _build_failure_samples(detail_df)
 
     st.caption("预览：多 Base URL 对比汇总")
     if not comparison_df.empty:
@@ -210,6 +251,7 @@ def _render_multi_url_export(all_df: pd.DataFrame, base_urls: list[str]) -> None
         {
             "detail.csv": detail_df,
             "comparison_summary.csv": comparison_df,
+            "failure_samples.csv": failure_df,
         }
     )
     st.download_button(
@@ -240,6 +282,19 @@ def render_export_module() -> None:
         return
 
     all_df["base_url"] = all_df["base_url"].astype(str).str.strip().str.rstrip("/")
+    if "source" not in all_df.columns:
+        all_df["source"] = "text"
+    source_options = sorted(all_df["source"].fillna("text").astype(str).replace("", "text").unique().tolist())
+    selected_sources = st.multiselect(
+        "选择模态",
+        options=source_options,
+        default=source_options,
+        key="export_sources",
+    )
+    if not selected_sources:
+        st.info("请至少选择一个模态。")
+        return
+    all_df = all_df[all_df["source"].astype(str).isin(selected_sources)].copy()
     base_urls = sorted(all_df["base_url"].dropna().unique().tolist())
     if not base_urls:
         st.warning("未找到任何 Base URL 数据。")

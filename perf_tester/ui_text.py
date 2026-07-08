@@ -1,22 +1,36 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+import time
+from typing import Any
 
+import aiohttp
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from .benchmark import fetch_models_catalog, run_benchmark
-from .chat import run_chat_stream
-from .constants import DEFAULT_PROMPT, HISTORY_CSV, RESULTS_CSV, RESULT_COLUMNS
+from .benchmark import fetch_models_catalog
+from .constants import DEFAULT_PROMPT, HISTORY_CSV, REQUEST_TIMEOUT_SECONDS, RESULTS_CSV, RESULT_COLUMNS
+from .datasets import (
+    case_metadata,
+    default_case,
+    evaluate_expected_checks,
+    render_payload_template,
+)
+from .models import RequestMetrics
+from .provider_templates import dumps_json, render_template, template_names
 from .storage import (
     append_results,
+    append_result_rows,
     delete_result_by_row_index,
     load_history_df,
     load_history_for_base_url,
     load_results_df,
+    request_metrics_to_result_rows,
     save_history,
+    utc_now_iso,
 )
 
 
@@ -54,21 +68,416 @@ def render_history_hint() -> None:
         st.caption(hint)
 
 
-def validate_inputs(base_url: str, api_key: str, models: list[str], prompt: str, concurrent: int, repeat_count: int) -> list[str]:
-    errors: list[str] = []
-    if not base_url.strip():
-        errors.append("请填写 Base URL")
-    if not api_key.strip():
-        errors.append("请填写 API Key")
-    if not models:
-        errors.append("请至少选择一个模型")
-    if not prompt.strip():
-        errors.append("Prompt 不能为空")
-    if concurrent <= 0:
-        errors.append("并发数必须大于 0")
-    if repeat_count <= 0:
-        errors.append("测试轮数必须大于 0")
-    return errors
+def _strip_json_comments(raw_text: str) -> str:
+    without_block_comments = re.sub(r"/\*.*?\*/", "", raw_text, flags=re.DOTALL)
+    result_lines: list[str] = []
+    for line in without_block_comments.splitlines():
+        in_string = False
+        escaped = False
+        cut_at: int | None = None
+        for index, char in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+                continue
+            if char == '"':
+                in_string = not in_string
+                continue
+            if not in_string and char == "/" and index + 1 < len(line) and line[index + 1] == "/":
+                cut_at = index
+                break
+        result_lines.append(line[:cut_at] if cut_at is not None else line)
+    return "\n".join(result_lines)
+
+
+def _parse_json_object(raw_text: str, label: str) -> dict[str, object]:
+    text = _strip_json_comments(raw_text).strip()
+    if not text:
+        return {}
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} 必须是 JSON 对象")
+    return parsed
+
+
+def _parse_json_value(raw_text: str, label: str) -> object | None:
+    text = _strip_json_comments(raw_text).strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{label} JSON 解析失败: {exc}") from exc
+
+
+def _textarea_height(raw_text: str, min_height: int = 96, max_height: int = 520) -> int:
+    lines = raw_text.splitlines() or [""]
+    visual_lines = 0
+    for line in lines:
+        visual_lines += max(1, (len(line) // 96) + 1)
+    return max(min_height, min(max_height, visual_lines * 22 + 42))
+
+
+def _dynamic_text_area(label: str, key: str, default: str, min_height: int = 96, max_height: int = 520) -> str:
+    if key not in st.session_state:
+        st.session_state[key] = default
+    current = str(st.session_state.get(key, ""))
+    return st.text_area(
+        label,
+        key=key,
+        height=_textarea_height(current, min_height=min_height, max_height=max_height),
+    )
+
+
+def _default_text_url(base_url: str) -> str:
+    normalized = base_url.strip().rstrip("/")
+    if not normalized:
+        return "https://api.openai.com/v1/chat/completions"
+    return f"{normalized}/v1/chat/completions"
+
+
+def _default_text_headers(api_key: str) -> dict[str, str]:
+    token = api_key.strip() or "YOUR_API_KEY"
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+
+
+def _default_text_body(model: str = "") -> dict[str, object]:
+    return {
+        "model": model or "gpt-4.1-mini",
+        "messages": [{"role": "user", "content": DEFAULT_PROMPT}],
+        "temperature": 0,
+        "reasoning_effort": "none",
+        "stream": True,
+    }
+
+
+def _apply_generic_text_defaults(base_url: str, api_key: str, model: str = "") -> None:
+    st.session_state["generic_text_method"] = "POST"
+    st.session_state["generic_text_url"] = _default_text_url(base_url)
+    st.session_state["generic_text_headers_json"] = json.dumps(
+        _default_text_headers(api_key),
+        ensure_ascii=False,
+        indent=2,
+    )
+    st.session_state["generic_text_body_json"] = json.dumps(_default_text_body(model), ensure_ascii=False, indent=2)
+
+
+def _ensure_generic_text_defaults(base_url: str, api_key: str, model: str = "") -> None:
+    if "generic_text_url" not in st.session_state:
+        _apply_generic_text_defaults(base_url, api_key, model)
+        st.session_state["generic_text_last_base_url"] = base_url.strip().rstrip("/")
+        return
+    # Base URL 变化时直接重新生成请求 URL，避免字符串替换导致路径重复累积
+    last_base = st.session_state.get("generic_text_last_base_url", "")
+    current_base = base_url.strip().rstrip("/")
+    if current_base and current_base != last_base:
+        st.session_state["generic_text_url"] = _default_text_url(base_url)
+        st.session_state["generic_text_last_base_url"] = current_base
+    if api_key.strip():
+        current = str(st.session_state.get("generic_text_headers_json", ""))
+        if "Bearer YOUR_API_KEY" in current:
+            st.session_state["generic_text_headers_json"] = current.replace(
+                "Bearer YOUR_API_KEY",
+                f"Bearer {api_key.strip()}",
+            )
+
+
+def _extract_text_model(payload: object) -> str:
+    if isinstance(payload, dict) and isinstance(payload.get("model"), str) and payload["model"].strip():
+        return payload["model"].strip()
+    return "custom"
+
+
+def _extract_text_input(payload: object) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    messages = payload.get("messages")
+    if isinstance(messages, list) and messages:
+        last = messages[-1]
+        if isinstance(last, dict):
+            content = last.get("content")
+            if isinstance(content, str):
+                return content
+            return json.dumps(content, ensure_ascii=False)
+    prompt = payload.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _extract_text_output(payload: object) -> str:
+    if not isinstance(payload, dict):
+        return json.dumps(payload, ensure_ascii=False)
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            message = first.get("message")
+            if isinstance(message, dict) and isinstance(message.get("content"), str):
+                return message["content"]
+            text = first.get("text")
+            if isinstance(text, str):
+                return text
+            delta = first.get("delta")
+            if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+                return delta["content"]
+    return json.dumps(payload, ensure_ascii=False)[:4000]
+
+
+def _extract_total_tokens(payload: object) -> int:
+    if isinstance(payload, dict):
+        usage = payload.get("usage")
+        if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), (int, float)):
+            return int(usage["total_tokens"])
+    return 0
+
+
+def _is_stream_response(payload: object, response: aiohttp.ClientResponse) -> bool:
+    if isinstance(payload, dict) and payload.get("stream") is True:
+        return True
+    content_type = response.headers.get("Content-Type", "")
+    return "text/event-stream" in content_type
+
+
+async def _handle_stream_response(
+    response: aiohttp.ClientResponse,
+    *,
+    index: int,
+    model: str,
+    input_text: str,
+    concurrent: int,
+    started_at: float,
+    timestamp: str,
+    start_at: str,
+) -> RequestMetrics:
+    """逐行读取 SSE 流，计算 TTFT / ITL / 输出文本 / usage。"""
+    output_parts: list[str] = []
+    itl_values: list[float] = []
+    ttft: float | None = None
+    first_token_at: str = ""
+    total_tokens = 0
+    last_token_time: float | None = None
+    usage_payload: dict[str, object] | None = None
+    raw_chunks: list[str] = []
+
+    async for raw_line in response.content:
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not line:
+            continue
+        if line.startswith("data:"):
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except json.JSONDecodeError:
+                raw_chunks.append(data_str)
+                continue
+            raw_chunks.append(data_str)
+            if isinstance(chunk, dict):
+                usage = chunk.get("usage")
+                if isinstance(usage, dict):
+                    usage_payload = usage
+                choices = chunk.get("choices")
+                if isinstance(choices, list) and choices:
+                    delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                    content = ""
+                    if isinstance(delta, dict):
+                        content = delta.get("content") or ""
+                    if content:
+                        now = time.perf_counter()
+                        if ttft is None:
+                            ttft = round(now - started_at, 6)
+                            first_token_at = utc_now_iso()
+                        else:
+                            itl_values.append(round(now - last_token_time, 6))
+                        last_token_time = now
+                        output_parts.append(content)
+
+    total_time = round(time.perf_counter() - started_at, 6)
+    end_at = utc_now_iso()
+    output_text = "".join(output_parts)
+    if usage_payload is not None:
+        total_tokens = _extract_total_tokens(usage_payload)
+    if total_tokens == 0 and output_text:
+        total_tokens = len(output_text)
+
+    itl_avg = round(sum(itl_values) / len(itl_values), 6) if itl_values else None
+    itl_p50 = round(sorted(itl_values)[len(itl_values) // 2], 6) if itl_values else None
+    itl_p99 = round(sorted(itl_values)[int(len(itl_values) * 0.99)], 6) if itl_values else None
+    tpot = round(total_time / len(output_parts), 6) if output_parts else None
+
+    status = "success" if response.status < 400 else "http_error"
+    error = ""
+    if response.status >= 400:
+        error = f"HTTP {response.status}: {''.join(raw_chunks)[:500]}"
+
+    return RequestMetrics(
+        timestamp=timestamp,
+        base_url=str(response.url),
+        model=model,
+        concurrent=concurrent,
+        request_index=index,
+        scenario="generic_text",
+        status=status,
+        ttft=ttft,
+        tpot=tpot,
+        total_time=total_time,
+        total_tokens=total_tokens,
+        itl_avg=itl_avg,
+        itl_p50=itl_p50,
+        itl_p99=itl_p99,
+        itl_values=itl_values,
+        input_text=input_text,
+        output_text=output_text,
+        error=error,
+        start_at=start_at,
+        first_token_at=first_token_at,
+        end_at=end_at,
+    )
+
+
+async def _run_generic_text_requests(
+    method: str,
+    url: str,
+    headers: dict[str, object],
+    payload: object | None,
+    concurrent: int,
+    repeat_count: int,
+) -> tuple[list[RequestMetrics], object | None]:
+    if concurrent < 1:
+        raise ValueError("并发数必须大于 0")
+    if repeat_count < 1:
+        raise ValueError("测试轮数必须大于 0")
+
+    normalized_method = method.strip().upper() or "POST"
+    normalized_url = url.strip()
+    normalized_headers = {str(key): str(value) for key, value in headers.items() if str(key).strip()}
+    model = _extract_text_model(payload)
+    input_text = _extract_text_input(payload)
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS, sock_read=REQUEST_TIMEOUT_SECONDS)
+    connector = aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
+    semaphore = asyncio.Semaphore(concurrent)
+    preview_response: object | None = None
+
+    async def request_one(index: int, session: aiohttp.ClientSession) -> RequestMetrics:
+        nonlocal preview_response
+        timestamp = utc_now_iso()
+        start_at = utc_now_iso()
+        started_at = time.perf_counter()
+        async with semaphore:
+            try:
+                async with session.request(
+                    normalized_method,
+                    normalized_url,
+                    headers=normalized_headers,
+                    json=payload if normalized_method not in {"GET", "DELETE"} else None,
+                ) as response:
+                    is_stream = _is_stream_response(payload, response)
+                    if is_stream:
+                        result = await _handle_stream_response(
+                            response,
+                            index=index,
+                            model=model,
+                            input_text=input_text,
+                            concurrent=concurrent,
+                            started_at=started_at,
+                            timestamp=timestamp,
+                            start_at=start_at,
+                        )
+                        if preview_response is None:
+                            preview_response = {"output": result.output_text, "total_tokens": result.total_tokens}
+                        return result
+                    text = await response.text()
+                    total_time = round(time.perf_counter() - started_at, 6)
+                    end_at = utc_now_iso()
+                    if response.status >= 400:
+                        if preview_response is None:
+                            preview_response = {"error": f"HTTP {response.status}", "raw_text": text[:4000]}
+                        return RequestMetrics(
+                            timestamp=timestamp,
+                            base_url=normalized_url,
+                            model=model,
+                            concurrent=concurrent,
+                            request_index=index,
+                            scenario="generic_text",
+                            status="http_error",
+                            ttft=None,
+                            tpot=None,
+                            total_time=total_time,
+                            total_tokens=0,
+                            itl_avg=None,
+                            itl_p50=None,
+                            itl_p99=None,
+                            input_text=input_text,
+                            output_text="",
+                            error=f"HTTP {response.status}: {text[:500]}",
+                            start_at=start_at,
+                            first_token_at="",
+                            end_at=end_at,
+                        )
+                    try:
+                        parsed: object = json.loads(text)
+                    except json.JSONDecodeError:
+                        parsed = {"raw_text": text}
+                    if preview_response is None:
+                        preview_response = parsed
+                    return RequestMetrics(
+                        timestamp=timestamp,
+                        base_url=normalized_url,
+                        model=model,
+                        concurrent=concurrent,
+                        request_index=index,
+                        scenario="generic_text",
+                        status="success",
+                        ttft=None,
+                        tpot=None,
+                        total_time=total_time,
+                        total_tokens=_extract_total_tokens(parsed),
+                        itl_avg=None,
+                        itl_p50=None,
+                        itl_p99=None,
+                        input_text=input_text,
+                        output_text=_extract_text_output(parsed),
+                        error="",
+                        start_at=start_at,
+                        first_token_at="",
+                        end_at=end_at,
+                    )
+            except Exception as exc:
+                total_time = round(time.perf_counter() - started_at, 6)
+                return RequestMetrics(
+                    timestamp=timestamp,
+                    base_url=normalized_url,
+                    model=model,
+                    concurrent=concurrent,
+                    request_index=index,
+                    scenario="generic_text",
+                    status="error",
+                    ttft=None,
+                    tpot=None,
+                    total_time=total_time,
+                    total_tokens=0,
+                    itl_avg=None,
+                    itl_p50=None,
+                    itl_p99=None,
+                    input_text=input_text,
+                    output_text="",
+                    error=str(exc),
+                    start_at=start_at,
+                    first_token_at="",
+                    end_at=utc_now_iso(),
+                )
+
+    total_requests = concurrent * repeat_count
+    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+        results = await asyncio.gather(*(request_one(index, session) for index in range(1, total_requests + 1)))
+    return results, preview_response
 
 
 def format_time_columns(frame: pd.DataFrame) -> pd.DataFrame:
@@ -322,74 +731,6 @@ def render_persisted_results() -> None:
 
 
 
-def render_chat_module(base_url: str, api_key: str, available_models: list[str]) -> None:
-    st.subheader("对话测试（流式）")
-    if not available_models:
-        st.info("请先点击“拉取模型”，再进行流式对话测试。")
-        return
-
-    chat_search_keyword = st.text_input(
-        "对话模型搜索",
-        key="chat_model_search_keyword",
-        placeholder="输入模型名关键词，例如 qwen / gpt / deepseek",
-    ).strip()
-    filtered_chat_models = [
-        model
-        for model in available_models
-        if (not chat_search_keyword) or (chat_search_keyword.lower() in model.lower())
-    ]
-    current_model = st.session_state.get("chat_model_select", "")
-    if current_model and current_model not in filtered_chat_models and current_model in available_models:
-        filtered_chat_models = [current_model] + filtered_chat_models
-    if not filtered_chat_models:
-        st.warning("没有匹配的对话模型，请调整搜索关键词。")
-        return
-    if current_model not in filtered_chat_models:
-        st.session_state["chat_model_select"] = filtered_chat_models[0]
-
-    chat_model = st.selectbox("对话模型", options=filtered_chat_models, key="chat_model_select")
-    chat_prompt = st.text_area("对话输入", key="chat_prompt", height=120)
-    stream_placeholder = st.empty()
-
-    if st.button("发送对话", width="stretch"):
-        if not base_url.strip():
-            st.error("请先填写 Base URL")
-            return
-        if not api_key.strip():
-            st.error("请先填写 API Key")
-            return
-        if not chat_prompt.strip():
-            st.error("对话输入不能为空")
-            return
-
-        chunks: list[str] = []
-
-        def on_token(chunk: str) -> None:
-            chunks.append(chunk)
-            stream_placeholder.markdown("".join(chunks))
-
-        with st.spinner("正在流式生成回复..."):
-            result = asyncio.run(
-                run_chat_stream(
-                    base_url=base_url.strip().rstrip("/"),
-                    api_key=api_key,
-                    model=chat_model,
-                    prompt=chat_prompt,
-                    stream_callback=on_token,
-                )
-            )
-
-        if result.status != "success":
-            st.error(f"对话请求失败: {result.error or result.status}")
-        else:
-            st.success("对话完成")
-
-        append_results([result])
-        latest_df = load_results_df().tail(200)
-        st.session_state["raw_results_df"] = latest_df
-        st.session_state["chat_output"] = "".join(chunks)
-
-
 def render_text_module() -> None:
     st.subheader("文本模型测试")
     history_df = load_history_df()
@@ -420,6 +761,12 @@ def render_text_module() -> None:
 
         maybe_apply_cached_history(base_url)
         api_key = st.text_input("API Key", key="api_key_input", type="password")
+        persist_api_key = st.checkbox(
+            "保存 API Key 到本地历史",
+            value=False,
+            key="persist_api_key_history",
+            help="默认不保存 API Key；勾选后会明文写入 history_config.csv，仅建议在受控本地环境使用。",
+        )
         render_history_hint()
 
         if st.button("拉取模型", width="stretch"):
@@ -438,6 +785,7 @@ def render_text_module() -> None:
                     models=catalog.get("all", []),
                     selected_models=st.session_state.get("selected_models", []),
                     model_catalog=catalog,
+                    persist_api_key=bool(persist_api_key),
                 )
 
                 st.success(
@@ -473,61 +821,179 @@ def render_text_module() -> None:
         )
 
     with params_col:
-        st.markdown("#### 压测参数")
-        concurrent = st.number_input(
-            "Concurrent Requests",
-            min_value=1,
-            max_value=10000,
-            value=1,
-            step=1,
-            help="每轮同时发起的请求数。",
-        )
-        repeat_count = st.number_input(
-            "Repeat Count",
-            min_value=1,
-            max_value=10000,
-            value=1,
-            step=1,
-            help="轮数。每个模型总请求数 = Concurrent Requests × Repeat Count。",
-        )
-        prompt = st.text_area("Prompt", value=DEFAULT_PROMPT, height=180)
+        st.markdown("#### 通用 HTTP 文本测试")
+        default_model = selected_models[0] if selected_models else ""
+        _ensure_generic_text_defaults(base_url, api_key, default_model)
 
-        if st.button("开始压测", type="primary", width="stretch"):
-            validation_errors = validate_inputs(base_url, api_key, selected_models, prompt, int(concurrent), int(repeat_count))
-            if validation_errors:
-                for error in validation_errors:
-                    st.error(error)
-            else:
-                try:
-                    with st.spinner("正在执行异步流式压测..."):
-                        results = asyncio.run(
-                            run_benchmark(
-                                base_url=base_url.strip().rstrip("/"),
-                                api_key=api_key,
-                                selected_models=selected_models,
+        if st.button("一键填充 OpenAI Chat 默认参数", width="stretch", key="fill_generic_text_defaults_btn"):
+            _apply_generic_text_defaults(base_url, api_key, default_model)
+            st.rerun()
+
+        template_options = template_names("text")
+        if template_options:
+            provider_col, apply_col = st.columns([2, 1])
+            with provider_col:
+                selected_template = st.selectbox("供应商模板", options=template_options, key="generic_text_provider_template")
+            with apply_col:
+                st.write("")
+                if st.button("应用模板", width="stretch", key="apply_text_provider_template_btn"):
+                    template = render_template(
+                        selected_template,
+                        base_url=base_url,
+                        api_key=api_key,
+                        model=default_model or "gpt-4.1-mini",
+                        prompt=DEFAULT_PROMPT,
+                    )
+                    st.session_state["generic_text_method"] = str(template.get("method", "POST"))
+                    st.session_state["generic_text_url"] = str(template.get("url", _default_text_url(base_url)))
+                    st.session_state["generic_text_headers_json"] = dumps_json(template.get("headers", {}))
+                    st.session_state["generic_text_body_json"] = dumps_json(template.get("body", {}))
+                    st.rerun()
+
+        st.caption("默认按 OpenAI `/v1/chat/completions` 填充；Method、URL、Headers、Body 都可手动改。JSON 输入支持 `//` 和 `/* ... */` 注释。")
+
+        method_col, url_col = st.columns([1, 3])
+        with method_col:
+            method = st.selectbox(
+                "请求 Method",
+                options=["POST", "PUT", "PATCH", "GET"],
+                key="generic_text_method",
+            )
+        with url_col:
+            url = _dynamic_text_area(
+                "请求 URL",
+                "generic_text_url",
+                _default_text_url(base_url),
+                min_height=68,
+                max_height=160,
+            ).strip()
+
+        headers_text = _dynamic_text_area(
+            "请求 Headers (JSON object)",
+            "generic_text_headers_json",
+            json.dumps(_default_text_headers(api_key), ensure_ascii=False, indent=2),
+            min_height=100,
+            max_height=320,
+        )
+        default_body_text = json.dumps(_default_text_body(default_model), ensure_ascii=False, indent=2)
+        st.session_state.setdefault("generic_text_body_json", default_body_text)
+        body_text = _dynamic_text_area(
+            "请求 Body (JSON)",
+            "generic_text_body_json",
+            default_body_text,
+            min_height=180,
+            max_height=680,
+        )
+
+        run_col1, run_col2 = st.columns(2)
+        with run_col1:
+            concurrent = st.number_input(
+                "Concurrent Requests",
+                min_value=1,
+                max_value=10000,
+                value=1,
+                step=1,
+                key="generic_text_concurrent",
+                help="每轮同时发起的请求数。",
+            )
+        with run_col2:
+            repeat_count = st.number_input(
+                "Repeat Count",
+                min_value=1,
+                max_value=10000,
+                value=1,
+                step=1,
+                key="generic_text_repeat_count",
+                help="轮数。总请求数 = Concurrent Requests × Repeat Count。",
+            )
+        estimated_text_requests = int(concurrent) * int(repeat_count)
+        confirm_large_text_run = True
+        if estimated_text_requests > 1000:
+            st.warning(f"本次每个用例会发送 {estimated_text_requests} 个请求，请确认供应商限流和费用风险。")
+            confirm_large_text_run = st.checkbox("确认执行大批量文本请求", key="confirm_large_text_run")
+
+        if st.button("发送通用文本请求", type="primary", width="stretch", key="generic_text_run_btn"):
+            if not confirm_large_text_run:
+                st.error("请先确认执行大批量文本请求。")
+                return
+            try:
+                headers = _parse_json_object(headers_text, "请求 Headers")
+                body = _parse_json_value(body_text, "请求 Body")
+            except Exception as exc:
+                st.error(str(exc))
+                return
+            if not url:
+                st.error("请求 URL 不能为空")
+                return
+
+            try:
+                with st.spinner("正在执行通用 HTTP 文本测试..."):
+                    cases = [default_case("text", _extract_text_input(body))]
+                    all_results: list[RequestMetrics] = []
+                    persisted_rows: list[dict[str, object]] = []
+                    preview_response: object | None = None
+                    for case in cases:
+                        case_body = render_payload_template(body_text, case, _extract_text_model(body))
+                        results, current_preview = asyncio.run(
+                            _run_generic_text_requests(
+                                method=method,
+                                url=url,
+                                headers=headers,
+                                payload=case_body,
                                 concurrent=int(concurrent),
                                 repeat_count=int(repeat_count),
-                                prompt=prompt,
                             )
                         )
-                    append_results(results)
-                    if any(item.status == "success" for item in results):
-                        save_history(
-                            base_url=base_url,
-                            api_key=api_key,
-                            models=st.session_state.get("available_models", []) or selected_models,
-                            selected_models=selected_models,
-                            model_catalog=st.session_state.get("model_catalog", {}),
+                        all_results.extend(results)
+                        case_rows = request_metrics_to_result_rows(
+                            results,
+                            source="text",
+                            provider="Generic HTTP",
+                            **case_metadata(case),
                         )
-                    raw_df = pd.DataFrame([row.__dict__ for row in results])
-                    st.session_state["raw_results_df"] = raw_df
-                    st.session_state["summary_df"] = summarize_from_results_df(raw_df)
-                    st.success("压测完成")
-                except Exception as exc:
-                    st.error(f"压测执行失败: {exc}")
-                    st.caption("提示: 若本轮已有请求成功，明细可能已写入 perf_test_results.csv。")
+                        for row in case_rows:
+                            check_status, check_error = evaluate_expected_checks(
+                                case,
+                                output_text=str(row.get("output_text") or ""),
+                            )
+                            row["check_status"] = check_status
+                            row["check_error"] = check_error
+                            if check_status == "fail" and row.get("status") == "success":
+                                row["status"] = "check_failed"
+                        persisted_rows.extend(case_rows)
+                        if preview_response is None:
+                            preview_response = current_preview
+            except Exception as exc:
+                st.error(f"通用文本请求失败: {exc}")
+                return
 
-        render_chat_module(base_url=base_url, api_key=api_key, available_models=available_models)
+            if persisted_rows:
+                append_result_rows(persisted_rows)
+            else:
+                append_results(all_results)
+            if any(item.status == "success" for item in all_results):
+                models_for_history = st.session_state.get("available_models", []) or [_extract_text_model(body)]
+                save_history(
+                    base_url=base_url or url,
+                    api_key=api_key,
+                    models=models_for_history,
+                    selected_models=[_extract_text_model(body)],
+                    model_catalog=st.session_state.get("model_catalog", {}),
+                    persist_api_key=bool(persist_api_key),
+                )
+            raw_df = pd.DataFrame(persisted_rows or [row.__dict__ for row in all_results])
+            st.session_state["raw_results_df"] = raw_df
+            st.session_state["summary_df"] = summarize_from_results_df(raw_df)
+            st.session_state["generic_text_response"] = json.dumps(preview_response or {}, ensure_ascii=False, indent=2)
+            success_count = sum(1 for item in all_results if item.status == "success")
+            st.success(f"通用文本测试完成：成功 {success_count} / 总数 {len(all_results)}")
+
+        with st.expander("通用文本响应 JSON"):
+            raw_response = st.session_state.get("generic_text_response", "")
+            if raw_response:
+                st.code(raw_response, language="json")
+            else:
+                st.caption("尚未发送通用文本请求。")
 
     st.divider()
     render_summary()

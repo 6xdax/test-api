@@ -1,0 +1,24 @@
+{
+  "source": "video",
+  "create_method": "POST",
+  "create_url": "https://api.tokenrouter.com/v1/video/generations",
+  "headers": {
+    "Authorization": "Bearer {api_key}",
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "model": "{model}",
+    "prompt": "{prompt}",
+    "metadata": {
+      "duration": 5,
+      "resolution": "720p"
+    }
+  },
+  "task_id_path": "task_id",
+  "status_path": "data.status",
+  "progress_path": "data.progress",
+  "result_url_path": "data.result_url",
+  "poll_method": "GET",
+  "poll_url_template": "https://api.tokenrouter.com/v1/video/generations/{task_id}",
+  "terminal_statuses": "SUCCESS,SUCCEEDED,FAILURE,FAILED,CANCELLED,CANCELED"
+}

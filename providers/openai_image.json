@@ -1,0 +1,15 @@
+{
+  "source": "image",
+  "method": "POST",
+  "url": "{base_url}/v1/images/generations",
+  "headers": {
+    "Authorization": "Bearer {api_key}",
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "model": "{model}",
+    "prompt": "{prompt}",
+    "size": "1024x1024",
+    "n": 1
+  }
+}
